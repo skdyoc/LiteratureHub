@@ -1,0 +1,154 @@
+{
+  "_readme": [
+    "LiteratureHub 主配置模板。",
+    "用法:复制本文件为 config/config.local.json 再按需修改(该文件已被 .gitignore 忽略,不要提交)。",
+    "所有 *_file 字段都相对于【库根目录】,即 secrets/xxx.txt 指 <库根>/secrets/xxx.txt。",
+    "留 null 的项=该功能不启用:界面会如实提示『未配置』,本地功能不受影响。"
+  ],
+
+  "app": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "open_browser": false,
+    "_comment_open_browser": "true=启动后自动打开浏览器(用 start.bat 时它自己会开)",
+    "manage_files": "copy",
+    "_comment_manage": "copy=导入时把 PDF/MD/图片复制进 data/library/(原文件不动);reference=仅索引不复制"
+  },
+
+  "database": {
+    "path": "data/library.db",
+    "_comment": "SQLite 单文件,首次启动自动创建。这是唯一数据源。"
+  },
+
+  "library": {
+    "default_root": null,
+    "_comment": "首次启动且库为空时,自动【只读】导入这个目录下的文献树;不移动/不修改原文件"
+  },
+
+  "import_defaults": {
+    "enrich": true,
+    "_comment": "导入时是否自动联网补全元数据(Crossref/OpenAlex,免费无密钥)"
+  },
+
+  "path_map": {
+    "_comment": [
+      "路径前缀映射:换机器 / 映射盘 / 网络共享盘时用。",
+      "键=库里记录的旧前缀,值=本机实际前缀;访问 PDF/MD 时自动替换。",
+      "示例(下面这条是占位,请改成你自己的路径映射,不需要就删掉):"
+    ],
+    "X:\\old-machine\\papers": "D:\\papers\\my-library"
+  },
+
+  "connectors": {
+    "_comment": "外部服务。每一个都是可选的:没配就如实报『未配置』,不会伪造数据。",
+
+    "elsevier": {
+      "api_key_file": "secrets/elsevier_api_key.txt",
+      "_comment": "Scopus 在线检索。申请:https://dev.elsevier.com (免费 2000 次/周)。文件内容=纯密钥一行"
+    },
+
+    "mineru": {
+      "token_file": "secrets/mineru_token.txt",
+      "endpoint": "https://mineru.net/api/v4",
+      "_comment": "PDF→Markdown 转换。申请:https://mineru.net → API Keys。注意:单文件 200 页上限"
+    },
+
+    "unpaywall": {
+      "email_file": "secrets/unpaywall_email.txt",
+      "_comment": "开放获取(PDF 直链)探测。只填一个邮箱即可。留空则回退用 OpenAlex(免密钥)"
+    },
+
+    "openalex": {
+      "mailto": null,
+      "_comment": "填邮箱可进 polite pool(更快更稳);留空也能用"
+    },
+
+    "crossref": {
+      "mailto": null,
+      "_comment": "同上,元数据补全用"
+    },
+
+    "ai": {
+      "provider": "deepseek",
+      "base_url": "https://api.deepseek.com/anthropic",
+      "api_key_file": "secrets/ai_api_key.txt",
+      "model": "deepseek-v4-flash",
+      "confidence": 0.6,
+      "_comment": "AI 摘要/要点/标签建议/知识库问答。任何 OpenAI 兼容端点都行;",
+      "_comment_ollama": "想完全本地免密钥:provider 改 'ollama',base_url 改 http://127.0.0.1:11434/v1"
+    },
+
+    "cdp": {
+      "chrome_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "_comment_chrome_path": ["浏览器(Chrome 或 Edge)可执行文件的路径,「下载 PDF」功能要用。","这里预填的是 Chrome 在 Windows 上的标准位置;浏览器装在别处(或只用 Edge、绿色版)就改成实际路径。","填写的路径在本机不存在时,程序会到几个常见安装位置里去找,用第一个存在的","(Windows 的 Chrome 与 Edge、macOS、Linux 都在名单里,见 README「下载后还需要准备什么」)。","留 null 则下载功能如实报未配置,不会去找浏览器。","配置文件是 JSON:Windows 路径里的反斜杠要写成两个。"],
+      "user_data_dir": "data/chrome-profile",
+      "_comment_user_data_dir": "专用浏览器配置目录(独立于你日常用的浏览器;登录态只存在这里,不入库)",
+      "debug_port": 9222,
+      "_comment_debug_port": "调试端口;被占用时自动 +1 顺延",
+
+      "proxy": null,
+      "_comment_proxy": [
+        "本机 HTTP 代理。部分出版商(IOP 10.1088 等)在国内必须走代理,",
+        "否则会停在 Radware 人机验证页并报 unsupported_publisher。",
+        "留 null=直连。填了就必须能连上,否则所有 CDP 下载都会失败。",
+        "示例: \"http://127.0.0.1:7890\"",
+        "注意:填了 proxy 之后,浏览器走本服务提供的 PAC(/proxy.pac),",
+        "只有下面 proxy_domains 名单内的域名经过代理,其余一律直连——",
+        "机构订阅多按 IP 授权,整段流量走代理反而会丢权限。"
+      ],
+
+      "proxy_domains": [],
+      "_comment_proxy_domains": [
+        "只有这些域名走上面的 proxy(按域名后缀匹配),其余全部直连。",
+        "留空 = 全部直连(等于不用代理);填 [\"*\"] = 全部走代理。",
+        "想让 IOP 走代理就把它列进来,示例: [\"iopscience.iop.org\", \"iop.org\"]"
+      ],
+
+      "proxy_autostart": {
+        "_comment": [
+          "可选:让 LiteratureHub 按需启动/关闭代理(无 GUI 内核,如 mihomo / clash core)。",
+          "",
+          "所有权原则:",
+          "  - proxy 端口【已在监听】-> 只复用,绝不动它(可能是你自己开的代理);",
+          "  - 端口空闲且配了 exe    -> 本项目启动它,任务结束【只关自己启动的那个】;",
+          "  - 不配本项               -> 只做探测,代理没开就在日志里明说。",
+          "",
+          "mihomo 下载:https://github.com/MetaCubeX/mihomo/releases",
+          "  选 mihomo-windows-amd64.exe 放进 tools/mihomo/(该目录已被 .gitignore 忽略);",
+          "  也可以直接跑 python scripts/setup_mihomo.py 自动下载。",
+          "配置:把你订阅拿到的 yaml 放成 tools/mihomo/config.yaml,",
+          "  并确认里面 mixed-port 与下面的 port 一致。"
+        ],
+        "exe": null,
+        "_comment_exe": "示例: \"tools/mihomo/mihomo-windows-amd64.exe\"(相对库根)或绝对路径",
+        "args": ["-d", "tools/mihomo", "-f", "tools/mihomo/config.yaml"],
+        "_comment_args": "传给内核的参数;mihomo 与 clash core 都是 -d <目录> -f <配置>",
+        "port": 7890,
+        "_comment_port": "代理端口,必须与上面 proxy 里写的一致",
+        "health_url": "https://www.google.com",
+        "_comment_health_url": "启动后的连通性探针:端口开着 != 节点可用(踩过的坑)。填一个必须走代理才能访问的站点。",
+        "start_timeout": 25,
+        "_comment_start_timeout": "等待端口就绪的秒数"
+      },
+
+      "unobtainable_domains": [],
+      "_comment_unobtainable_domains": "人工标记为「拿不到 PDF」的出版商域名(按域名后缀匹配)。命中后不下载、不算 unsupported_publisher,批次里记为 publisher_blocked。示例: [\"some-publisher.com\"]",
+
+      "doi_url_overrides": {},
+      "_comment_doi_url_overrides": "DOI 前缀 -> 站点 URL 模板({doi} 会替换成完整 DOI)。用于 doi.org 记录损坏、但期刊自家站点能打开的情形。示例: {\"10.7527/\": \"https://hkxb.buaa.edu.cn/CN/{doi}\"}",
+
+      "domain_gate": true,
+      "_comment_domain_gate": "true=每个出版商首次遇到时暂停等人工确认;false=不拦首访,只在检测到 Cloudflare/Imperva/hCaptcha 等人机验证时才暂停"
+    }
+  },
+
+  "_关于PDF下载插件": [
+    "CDP 下载按出版商插件策略走,见 lithub/connectors/cdp_publishers/(以该目录为准)。",
+    "已内置 29 家:ScienceDirect / AIAA / AIP / ASME / Springer / IOP / MDPI / SAGE(含中国镜像) /",
+    "  Copernicus / Wiley / SSRN / SPIE / Cambridge Core / Tech Science Press / Frontiers / Nature /",
+    "  Acta IMEKO / RE&PQJ / EES / journals.pan.pl / RWTH Aachen / 航空学报 / ABCM /",
+    "  空气动力学学报 / SIGMA-NOT / IJSER / CNKI / IEEE Xplore。",
+    "遇到不支持的出版商:会如实报 unsupported_publisher 并给出建议的插件文件名,",
+    "  照 _base.py 的契约加一个 <name>.py 即可(核心代码零改动)。"
+  ]
+}

@@ -1,0 +1,10 @@
+fastapi>=0.110
+uvicorn>=0.29
+markdown>=3.6
+python-multipart>=0.0.9
+requests>=2.31
+websocket-client>=1.7
+httpx>=0.27
+pytest>=8.0
+# PyMuPDF: 本地页数统计,以及超过 MinerU 200 页上限时按书签取章/分片转换
+pymupdf>=1.24

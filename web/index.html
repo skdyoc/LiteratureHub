@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiteratureHub</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand">LiteratureHub <span class="sub">local MVP</span></div>
+  <div class="searchbox">
+    <input id="search" type="search" placeholder="全文搜索:标题/作者/摘要/正文;含中文时自动切换为子串检索(如:激波、学位论文)">
+    <button id="btn-search">搜索</button>
+    <button id="btn-clear" title="清空搜索">✕</button>
+  </div>
+  <div class="top-actions">
+    <button id="btn-import" title="非破坏性扫描,不会移动或修改任何文件">导入目录…</button>
+    <button id="btn-import-pdf" title="上传一个或多个 PDF 直接入库(存入受管附件库)">导入PDF</button>
+    <button id="btn-elsevier" title="Scopus 在线搜索,勾选结果入库(需配置 API Key)">在线搜索(Elsevier)</button>
+    <button id="btn-review" title="低置信度元数据人工确认(确认/修改/拒绝,manual 留痕)">审核队列</button>
+    <button id="btn-dups" title="重复文献处理:疑似同文合并(保留一篇)、同哈希文件标记副本">重复处理</button>
+    <button id="btn-kb" title="基于全库 Markdown 的知识库问答(FTS 检索+AI;未配置密钥时如实报错)">知识库问答</button>
+    <span id="stat-chip" class="chip" title="加载中">…</span>
+  </div>
+
+<div id="bulkbar" hidden>
+  <span id="bulk-count" class="chip">已选 0</span>
+  <button id="bk-md" title="对所选中无 MD 的文献逐篇调用 MinerU(并发 1,进度提示)">批量转MD</button>
+  <button id="bk-acquire" title="批量获取全文:OA 优先(Unpaywall/OpenAlex 直下),失败转 CDP 浏览器;带进度条">批量获取全文</button>
+  <button id="bk-cdp" title="CDP 批量下载:仅限文献类(article/thesis/conference)且无 PDF;首次进入每个出版商域名会暂停等你完成人机验证">CDP批量下载</button>
+  <button id="bk-remove" title="移除所选文献记录(可选同时删受管附件,原文件永不触碰)">批量移除</button>
+  <label>分组:<select id="bk-group"></select></label>
+  <button id="bk-group-add">加入</button>
+  <button id="bk-group-del">移出</button>
+  <button id="bk-clear">取消选择</button>
+</div>
+<button id="app-shutdown" title="停止后台服务:取消进行中的下载、关闭专用 Chrome、退出 uvicorn 并释放数据库锁。关闭页面前先点这里,就不会留下后台进程">⏻ 关闭后台服务</button>
+</header>
+
+<main id="layout">
+  <nav id="sidebar">
+    <div class="nav-group" data-group="all"><span>📚 全部文献</span><b class="count" id="c-all">0</b></div>
+    <div class="nav-group" data-group="year"><span>🗓 按年份</span></div>
+    <div id="years" class="sublist"></div>
+    <div class="nav-group" data-group="tags"><span>🏷 标签</span></div>
+    <div id="tags" class="sublist"></div>
+    <div class="nav-group" data-groups="1"><span>🗂 分组</span>
+      <button id="grp-new" title="新建手动分组">＋</button>
+      <button id="grp-new-smart" title="新建智能分组(按年份/期刊/标签/有无PDF/MD 实时过滤)">⚡</button>
+    </div>
+    <div id="groups" class="sublist"></div>
+    <div class="nav-group" data-group="nopdf"><span>🚫 无PDF</span><b class="count" id="c-nopdf">0</b></div>
+    <div class="nav-group" data-group="nomd"><span>🚫 无MD</span><b class="count" id="c-nomd">0</b></div>
+    <div class="nav-group" data-group="jobs"><span>⚙ 任务/连接器状态</span></div>
+    <div id="jobs" class="sublist small"></div>
+  </nav>
+
+  <section id="listpane">
+    <div class="list-head">
+      <select id="sort">
+        <option value="updated_desc">最近更新</option>
+        <option value="year_desc">年份 ↓</option>
+        <option value="year_asc">年份 ↑</option>
+        <option value="title_asc">标题 A-Z</option>
+      </select>
+      <span id="list-title">全部文献</span>
+      <span class="quicksel" title="把当前分组(列表)中符合状态的文献加入已选,可配合上方的批量操作">
+        快捷选:
+        <button class="qs" data-qs="pdf_missing">PDF未收录</button>
+        <button class="qs" data-qs="pdf_available">PDF已收录</button>
+        <button class="qs" data-qs="md_missing">MD未收录</button>
+        <button class="qs" data-qs="md_available">MD已收录</button>
+      </span>
+    </div>
+    <table id="papers">
+      <thead><tr>
+        <th><input type="checkbox" id="sel-all" title="全选/全不选"></th>
+        <th>PDF</th><th>MD</th><th>标题</th><th>第一作者</th><th>年份</th><th>期刊</th><th>DOI</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+    <div id="empty" class="empty" hidden>没有符合条件的文献</div>
+  </section>
+
+  <section id="detailpane">
+    <div id="detail" class="detail empty-detail">← 在列表中选择一篇文献</div>
+  </section>
+</main>
+
+<div id="elsevier-modal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <b>Elsevier Scopus 在线搜索</b>
+      <button id="btn-es-close">✕</button>
+    </div>
+    <div class="modal-search">
+      <input id="es-query" type="search" placeholder="例如 TITLE-ABS-KEY(survey sampling)">
+      <button id="es-search">搜索</button>
+    </div>
+    <div id="es-note" class="es-note"></div>
+    <div id="es-results" class="es-results"></div>
+    <div class="modal-foot">
+      <button id="es-more" hidden>加载更多</button>
+      <button id="es-import" disabled>入库所选</button>
+    </div>
+  </div>
+</div>
+
+<div id="review-modal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <b>元数据人工确认队列</b>
+      <button id="btn-rv-close">✕</button>
+    </div>
+    <div id="rv-note" class="es-note">加载中…</div>
+    <div id="rv-items" class="es-results"></div>
+  </div>
+</div>
+
+<div id="dups-modal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <b>重复文献处理</b>
+      <button id="btn-dp-close">✕</button>
+    </div>
+    <div id="dp-note" class="es-note">加载中…</div>
+    <div id="dp-items" class="es-results"></div>
+  </div>
+</div>
+
+<div id="kb-modal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <b>知识库问答(全库 Markdown)</b>
+      <button id="btn-kb-close">✕</button>
+    </div>
+    <div class="modal-search">
+      <input id="kb-question" type="search" placeholder="例如:哪些文献研究了跨声速激波/边界层干扰?">
+      <button id="kb-ask">提问</button>
+    </div>
+    <div id="kb-note" class="es-note"></div>
+    <div id="kb-answer" class="es-results mdcontent"></div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

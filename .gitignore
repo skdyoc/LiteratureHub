@@ -1,0 +1,52 @@
+# ---- 运行时数据(绝不提交)------------------------------------------------
+# 数据库、下载的文献、浏览器配置目录、转换产物 —— 全部属于用户数据
+data/
+
+# ---- 凭据(绝不提交)------------------------------------------------------
+# 只保留说明文件,其余一律忽略
+secrets/*
+!secrets/README.md
+
+# ---- 本机配置(绝不提交)--------------------------------------------------
+# config.example.json 是模板,config.local.json 是你自己的
+config/config.local.json
+config/config.local.json.bak-*
+config/*.bak-*
+
+# ---- 代理内核与订阅(二进制 + 个人订阅,不提交)----------------------------
+tools/mihomo/*.exe
+tools/mihomo/*.dat
+tools/mihomo/*.mmdb
+tools/mihomo/config.yaml
+tools/mihomo/cache.db*
+tools/mihomo/logs/
+!tools/mihomo/README.md
+
+# ---- Python --------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# ---- 编辑器 / 系统 -------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 日志与临时产物 ------------------------------------------------------
+*.log
+data/*.log
+*.crdownload
+*.tmp
+
+# ---- 打包产物(绝不提交)--------------------------------------------------
+# packaginguild.bat 生成:程序包、安装包,以及打包专用的虚拟环境
+build/
+dist/
+packaging/.venv-build/
