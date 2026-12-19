@@ -42,9 +42,19 @@ DEFAULTS: dict[str, Any] = {
     "app": {"host": "127.0.0.1", "port": 8765, "open_browser": False,
               # copy = auto-copy PDF/MD/images to data/library/ on
               # import (originals untouched); reference = index only
-              "manage_files": "copy"},
+              "manage_files": "copy",
+              # 启动后打开哪个界面:app = 桌面 app 窗口(lithub/app/),browser = 浏览器页面
+              "ui": "app",
+              # 「打开PDF」:builtin = app 内置阅读器,system = 系统默认程序
+              "pdf_reader": "builtin"},
     "database": {"path": "data/library.db"},
     "import_defaults": {"enrich": True},
+    # 获取链路(lithub/acquire/):页面上「获取链路」下拉框的默认值
+    "acquire": {
+        "default_chain": "multisource",          # 用户没选过时先走哪条
+        "fallback": True,                        # 第一条失败后自动换下一条
+        "extensions_dir": "extensions/acquire",  # 数据根下的热插拔链路目录
+    },
     # first-run bootstrap (start.bat -> scripts/first_run.py): when the db is
     # empty and this dir exists, it is imported once, non-destructively
     "library": {"default_root": None},
@@ -56,6 +66,9 @@ DEFAULTS: dict[str, Any] = {
         "elsevier": {"api_key_file": "secrets/elsevier_api_key.txt"},
         "mineru": {"token_file": "secrets/mineru_token.txt", "endpoint": "https://mineru.net/api/v4"},
         "unpaywall": {"email_file": "secrets/unpaywall_email.txt"},
+        # 多源下载链路的最后一步(开放获取拿不到时)。是否使用由使用者自行判断;
+        # 关掉后链路如实报告「Sci-Hub 已关闭」,不假装成功。
+        "scihub": {"enabled": True, "max_retries": 2},
         "openalex": {"mailto": None},
         "crossref": {"mailto": None},
         "ai": {
@@ -93,10 +106,15 @@ class Config:
         local = root / "config" / "config.local.json"
         if not local.is_file():
             _ensure_local_from_example(root, local)
-        merged = _deep_merge(DEFAULTS, {})
-        if local.is_file():
-            merged = _deep_merge(merged, json.loads(local.read_text(encoding="utf-8")))
-        return cls(merged, root)
+        return cls(_merged(root), root)
+
+    def reload(self) -> None:
+        """Re-read config.local.json (the page's 「设置」 window called 应用 / 保存).
+
+        The whole dict is replaced - never edited in place: nested dicts that the
+        local file does not mention are the very same objects as config.DEFAULTS,
+        so editing one of them here would change the global defaults for everyone."""
+        self._data = _merged(self.root)
 
     def get(self, dotted: str, default: Any = None) -> Any:
         node: Any = self._data
@@ -135,6 +153,15 @@ class Config:
                 mapped = Path(str(new)).joinpath(rest) if rest else Path(str(new))
                 return Path("\\\\?\\" + str(mapped)) if had_lp else mapped
         return Path(("\\\\?\\" + p) if had_lp else p)
+
+
+def _merged(root: Path) -> dict[str, Any]:
+    """DEFAULTS deep-merged with the local config file (when there is one)."""
+    merged = _deep_merge(DEFAULTS, {})
+    local = root / "config" / "config.local.json"
+    if local.is_file():
+        merged = _deep_merge(merged, json.loads(local.read_text(encoding="utf-8")))
+    return merged
 
 
 def _deep_merge(base: dict, override: dict) -> dict:

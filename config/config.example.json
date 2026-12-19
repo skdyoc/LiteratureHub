@@ -3,7 +3,13 @@
     "LiteratureHub 主配置模板。",
     "用法:复制本文件为 config/config.local.json 再按需修改(该文件已被 .gitignore 忽略,不要提交)。",
     "所有 *_file 字段都相对于【库根目录】,即 secrets/xxx.txt 指 <库根>/secrets/xxx.txt。",
-    "留 null 的项=该功能不启用:界面会如实提示『未配置』,本地功能不受影响。"
+    "留 null 的项=该功能不启用:界面会如实提示『未配置』,本地功能不受影响。",
+    "大部分开关不用手改这个文件:界面顶栏的『⚙ 设置』窗口里有全部开关(界面、下载来源、Sci-Hub、",
+    "  代理与 VPN、浏览器下载、AI、在线服务、导入),点『应用』会替你写回这里(先留一份 .bak-ui-<时间> 备份)并立即生效,不用重启。",
+    "窗口里每一项都标着默认值和它的来历(原有行为 / literature_downloader 原模块行为 / 用户决定 / 新加的可选项):",
+    "  启用还是禁用由你决定,程序不替你决定;与默认相同的值不会写进这个文件。",
+    "仍然要手改这个文件的只有结构性的几项:端口与监听地址、数据库路径、路径映射、",
+    "  专用浏览器的资料目录与调试端口、热插拔链路目录。"
   ],
 
   "app": {
@@ -12,7 +18,11 @@
     "open_browser": false,
     "_comment_open_browser": "true=启动后自动打开浏览器(用 start.bat 时它自己会开)",
     "manage_files": "copy",
-    "_comment_manage": "copy=导入时把 PDF/MD/图片复制进 data/library/(原文件不动);reference=仅索引不复制"
+    "_comment_manage": "copy=导入时把 PDF/MD/图片复制进 data/library/(原文件不动);reference=仅索引不复制",
+    "ui": "app",
+    "_comment_ui": "启动后打开哪个界面:app=桌面 app 窗口(不依赖浏览器),browser=浏览器页面(原来的方式)。也可以在『⚙ 设置 → 界面』里改,重启后生效;或临时用 python -m lithub.desktop --ui browser 指定",
+    "pdf_reader": "builtin",
+    "_comment_pdf_reader": "app 窗口里点「打开PDF」:builtin=app 内置阅读器(翻页、缩放),system=交给系统默认程序(通常是浏览器)"
   },
 
   "database": {
@@ -28,6 +38,15 @@
   "import_defaults": {
     "enrich": true,
     "_comment": "导入时是否自动联网补全元数据(Crossref/OpenAlex,免费无密钥)"
+  },
+
+  "acquire": {
+    "default_chain": "multisource",
+    "_comment_default_chain": "页面上「获取链路」下拉框的默认值:用户没选过时先走哪条。可选值见 GET /api/acquire/chains(内置:multisource 多源下载、multisource_module 多源下载(literature_downloader 原模块)、cdp 浏览器下载)",
+    "fallback": true,
+    "_comment_fallback": "true=第一条链路没拿到的文献自动交给下一条链路;页面上可以随时改",
+    "extensions_dir": "extensions/acquire",
+    "_comment_extensions_dir": "热插拔链路目录(相对库根):往里面放一个 .py 文件就是一条新链路,不用重启、不用重新打包。里面的代码会被执行,只放自己写的或审过的文件"
   },
 
   "path_map": {
@@ -56,6 +75,19 @@
     "unpaywall": {
       "email_file": "secrets/unpaywall_email.txt",
       "_comment": "开放获取(PDF 直链)探测。只填一个邮箱即可。留空则回退用 OpenAlex(免密钥)"
+    },
+
+    "scihub": {
+      "enabled": true,
+      "_comment_enabled": [
+        "「多源下载」链路的最后一步:开放获取版本拿不到时,再试 Sci-Hub。",
+        "Sci-Hub 上的文献多为未经出版方授权的版本,在部分地区有版权风险——",
+        "是否使用由你判断并自行承担;不想用就在页面的『⚙ 设置 → 多源下载 · 来源』里关掉,",
+        "  或把 enabled 改成 false;",
+        "链路会如实报告『Sci-Hub 已关闭』,不会假装成功,也不会影响开放获取那几步。"
+      ],
+      "max_retries": 2,
+      "_comment_max_retries": "Sci-Hub 全部镜像都失败后的重试次数(每次会换可用的代理)。默认 2 = literature_downloader 原模块 MultiSourceDownloader 传的值;也可以在『⚙ 设置』里改"
     },
 
     "openalex": {
@@ -142,13 +174,20 @@
     }
   },
 
-  "_关于PDF下载插件": [
-    "CDP 下载按出版商插件策略走,见 lithub/connectors/cdp_publishers/(以该目录为准)。",
-    "已内置 29 家:ScienceDirect / AIAA / AIP / ASME / Springer / IOP / MDPI / SAGE(含中国镜像) /",
-    "  Copernicus / Wiley / SSRN / SPIE / Cambridge Core / Tech Science Press / Frontiers / Nature /",
-    "  Acta IMEKO / RE&PQJ / EES / journals.pan.pl / RWTH Aachen / 航空学报 / ABCM /",
-    "  空气动力学学报 / SIGMA-NOT / IJSER / CNKI / IEEE Xplore。",
-    "遇到不支持的出版商:会如实报 unsupported_publisher 并给出建议的插件文件名,",
-    "  照 _base.py 的契约加一个 <name>.py 即可(核心代码零改动)。"
+  "_关于PDF获取链路": [
+    "取 PDF 的方式叫「获取链路」,可插拔(见 lithub/acquire/):内置三条——",
+    "  multisource 多源下载(开放获取 Unpaywall/OpenAlex 优先,拿不到再 Sci-Hub,纯 HTTP)、",
+    "  multisource_module 多源下载(literature_downloader 原模块的 MultiSourceDownloader,原样调用)、",
+    "  cdp 浏览器下载(按出版商插件走,见 lithub/connectors/cdp_publishers/,已内置 29 家)。",
+    "先走哪条在页面的「获取链路」下拉框里选;新增一条链路 = 照 lithub/acquire/chains/_template.py",
+    "  写一个文件,放进 lithub/acquire/chains/ 或数据根下的 extensions/acquire/,详见 lithub/acquire/base.py。",
+    "链路里凡是「做 / 不做」的取舍(用哪些来源、超时与重试、读不读环境代理、要不要自动启动 VPN)",
+    "  都要声明成开关,出现在页面的『⚙ 设置』窗口里,由用户决定;没声明的读不到,所以写不死。",
+    "多源下载的默认行为 = literature_downloader 原模块原本的行为:沿用环境代理、自动检测本机代理、",
+    "  检测不到代理时自动启动 D:/mihomo/mihomo.exe(启动后不自动关)。不想这样就在『⚙ 设置 →",
+    "  多源下载 · 代理与 VPN』里关掉——启用还是禁用由你决定,程序没有替你关。",
+    "不论哪条链路取回的文件,入库前都过同一道校验:PDF 完整、且内容确为这篇。",
+    "遇到不支持的出版商:CDP 链路会如实报 unsupported_publisher 并给出建议的插件文件名,",
+    "  照 cdp_publishers/_base.py 的契约加一个 <name>.py 即可(核心代码零改动)。"
   ]
 }

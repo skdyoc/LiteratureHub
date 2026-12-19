@@ -91,6 +91,25 @@ def db(tmp_path: Path):
     d.close()
 
 
+@pytest.fixture(autouse=True)
+def _no_real_vpn_probe_or_launch(monkeypatch):
+    """整个测试套件都不许真的探测本机代理,更不许启动 Mihomo。
+
+    literature_downloader 原模块的 ``SciHubDownloader()`` 默认会「自动检测本机代理,
+    检测不到就启动 D:/mihomo/mihomo.exe」——这是用户要的默认行为,不能改;但测试里
+    走到这一步就会(2026-12-07 差点发生):向 google.com / **sci-hub.se** 发探测请求,
+    本机上 mihomo.exe 又真实存在,于是真的把它启动起来。所以在 VPNDetector 这一层
+    把「探测」换成一律未命中、把「启动」换成直接报错。要测检测器 / 自动启动逻辑
+    本身的用例,在自己的测试里再换成按需应答的假对象(monkeypatch 后设的生效)。"""
+    from lithub.connectors.literature_downloader.vpn_detector import VPNDetector
+
+    def _no_start(self):
+        raise AssertionError("tests must never launch the real Mihomo")
+
+    monkeypatch.setattr(VPNDetector, "_test_proxy", lambda self, url, timeout=5.0: False)
+    monkeypatch.setattr(VPNDetector, "start_mihomo", _no_start)
+
+
 @pytest.fixture()
 def client(tmp_path: Path, papers_root: Path):
     from fastapi.testclient import TestClient

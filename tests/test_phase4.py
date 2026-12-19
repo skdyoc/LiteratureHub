@@ -239,43 +239,46 @@ def test_enrich_batch_skips_cjk_and_books_usage(client, papers_root, monkeypatch
 
 # ---------------- first-run bootstrap -----------------------------------------
 
-def test_first_run_bootstrap(tmp_path):
+def test_first_run_bootstrap(tmp_path, monkeypatch):
+    """scripts/first_run.py creates the database and imports the configured
+    library.default_root once, then is a no-op.
+
+    It runs against a stand-in deployment folder. It used to overwrite the
+    user's REAL config/config.local.json (restoring it in `finally`) and to put
+    a scratch database into the real data/ - a hard kill in between would have
+    left the config lost (noticed 2026-12-07: the file's mtime changed on every
+    full test run)."""
+    from lithub import config as config_mod
     from lithub.config import Config
     from lithub.db import Database
-    import importlib
     sys.path.insert(0, str(ROOT / "scripts"))
     import first_run  # noqa: E402
 
     tree = tmp_path / "lit"
     make_paper(tree, "2020_Boot_paper", AIP_MD)
-    cfg_dir = ROOT / "config"
-    local = cfg_dir / "config.local.json"
-    backup = local.read_text(encoding="utf-8") if local.is_file() else None
-    local.write_text(json_dumps({"library": {"default_root": str(tree)}}),
-                     encoding="utf-8")
-    dbfile = ROOT / "data" / "first-run-test.db"
-    try:
-        # point the app db at a scratch file via config
-        local.write_text(json_dumps({"database": {"path": str(dbfile)},
-                                     "library": {"default_root": str(tree)}}),
-                         encoding="utf-8")
-        rc = first_run.main()
-        assert rc == 0
-        cfg = Config.load()
-        db = Database(cfg.db_path())
-        assert db.stats()["papers"] == 1
-        db.close()
-        # second call is a no-op (papers present)
-        assert first_run.main() == 0
-    finally:
-        if backup is not None:
-            local.write_text(backup, encoding="utf-8")
-        elif local.is_file():
-            local.unlink()
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(str(dbfile) + suffix)
-            if p.exists():
-                p.unlink()
+    # a stand-in for the deployment folder: config/ and data/ live under it
+    deploy = tmp_path / "deploy"
+    dbfile = deploy / "data" / "first-run-test.db"
+    (deploy / "config").mkdir(parents=True)
+    (deploy / "config" / "config.local.json").write_text(json_dumps(
+        {"database": {"path": str(dbfile)},
+         "library": {"default_root": str(tree)}}), encoding="utf-8")
+    monkeypatch.setattr(config_mod, "PACKAGE_ROOT", deploy)   # default_root() follows
+    real_local = ROOT / "config" / "config.local.json"
+    before = real_local.read_bytes() if real_local.is_file() else None
+
+    rc = first_run.main()
+    assert rc == 0
+    cfg = Config.load()
+    assert cfg.root == deploy.resolve()
+    db = Database(cfg.db_path())
+    assert db.stats()["papers"] == 1
+    db.close()
+    # second call is a no-op (papers present)
+    assert first_run.main() == 0
+    # nothing of the real deployment was touched
+    assert (real_local.read_bytes() if real_local.is_file() else None) == before
+    assert not (ROOT / "data" / "first-run-test.db").exists()
 
 
 def json_dumps(obj):

@@ -8,3 +8,19 @@ httpx>=0.27
 pytest>=8.0
 # PyMuPDF: 本地页数统计,以及超过 MinerU 200 页上限时按书签取章/分片转换
 pymupdf>=1.24
+# 「多源下载」链路里解析 Sci-Hub 页面用(lithub/connectors/literature_downloader);
+# 只在该链路里按需 import,所以不在 start.bat 的启动探测串里
+beautifulsoup4>=4.11
+lxml>=4.9
+# literature_downloader 原模块的依赖(独立版 requirements.txt 原本就列了):
+# PyYAML → ProxyManager.from_yaml() 读代理列表 / VPNDetector 读 Mihomo 端口;
+# psutil  → VPNDetector.start_mihomo() 判断 Mihomo 是否已在运行。
+# 这两个功能用不用由用户在页面「下载选项」里决定,依赖照原模块装齐。
+# 没装时代码仍可导入,用到对应功能时如实报错并提示安装。
+PyYAML>=6.0
+psutil>=5.9
+# 桌面 app 窗口(lithub/app/,PySide6 / Qt 6):默认界面,功能与浏览器页面相同。
+# 只在界面设为 app 窗口时才 import,所以不在 start.bat 的启动探测串里;
+# 缺了时启动会如实说明原因,并问这一次是否改用浏览器页面。
+# 内置 PDF 阅读器用的是上面的 pymupdf,不需要别的包。
+PySide6-Essentials>=6.8

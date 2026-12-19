@@ -18,6 +18,7 @@ echo [2/4] installing dependencies into %VENV% ...
 "%PY%" -m pip install --quiet --disable-pip-version-check -r requirements.txt pyinstaller || exit /b 1
 
 set /p VERSION=<packaging\VERSION
+set "PYTHONPATH=%CD%\packaging\build-site"
 echo [3/4] building dist\LiteratureHub  (version %VERSION%) ...
 "%PY%" -m PyInstaller --noconfirm --clean packaging\LiteratureHub.spec || exit /b 1
 

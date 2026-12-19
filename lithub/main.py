@@ -29,7 +29,7 @@ from .connectors.cdp_publishers._base import HumanActionRequested
 cfg = Config.load()
 db = Database(cfg.db_path())
 
-app = FastAPI(title="LiteratureHub", version="0.1.0",
+app = FastAPI(title="LiteratureHub", version="1.1.0",
               description="Local literature management MVP (phase 01)")
 
 WEB_DIR = web_dir()
@@ -78,24 +78,24 @@ def _resolve_file(paper_id: int, kind: str) -> tuple[Path, dict]:
 
 
 def _paper_detail(paper_id: int) -> dict:
-    row = _paper_or_404(paper_id)
-    row["authors"] = [r["name"] for r in db._conn.execute(
-        "SELECT a.name FROM paper_authors pa JOIN authors a ON a.id=pa.author_id "
-        "WHERE pa.paper_id=? ORDER BY pa.position", (paper_id,))]
-    row["tags"] = [r["name"] for r in db._conn.execute(
-        "SELECT t.name FROM paper_tags pt JOIN tags t ON t.id=pt.tag_id "
-        "WHERE pt.paper_id=? ORDER BY t.name", (paper_id,))]
-    row["files"] = [dict(r) for r in db._conn.execute(
-        "SELECT id, kind, rel_path, path, size, sha256, status, managed "
-        "FROM files WHERE paper_id=? ORDER BY kind, rel_path", (paper_id,))]
-    row["provenance"] = db.provenance(paper_id)
-    if isinstance(row.get("keywords"), str):
-        try:
-            row["keywords"] = json.loads(row["keywords"])
-        except json.JSONDecodeError:
-            row["keywords"] = []
-    return row
-
+    with db._lock:
+        row = _paper_or_404(paper_id)
+        row["authors"] = [r["name"] for r in db._conn.execute(
+            "SELECT a.name FROM paper_authors pa JOIN authors a ON a.id=pa.author_id "
+            "WHERE pa.paper_id=? ORDER BY pa.position", (paper_id,))]
+        row["tags"] = [r["name"] for r in db._conn.execute(
+            "SELECT t.name FROM paper_tags pt JOIN tags t ON t.id=pt.tag_id "
+            "WHERE pt.paper_id=? ORDER BY t.name", (paper_id,))]
+        row["files"] = [dict(r) for r in db._conn.execute(
+            "SELECT id, kind, rel_path, path, size, sha256, status, managed "
+            "FROM files WHERE paper_id=? ORDER BY kind, rel_path", (paper_id,))]
+        row["provenance"] = db.provenance(paper_id)
+        if isinstance(row.get("keywords"), str):
+            try:
+                row["keywords"] = json.loads(row["keywords"])
+            except json.JSONDecodeError:
+                row["keywords"] = []
+        return row
 
 # ----------------------------- UI + assets -----------------------------
 
@@ -864,6 +864,9 @@ def wait_all_batches(timeout: float = 30.0) -> None:
     for th in list(_batch_threads):
         remain = max(0.05, deadline - _t.time())
         th.join(remain)
+    # acquire-framework batches keep their own thread list (lithub/acquire/runner.py)
+    from .acquire import runner as _acquire_runner
+    _acquire_runner.wait_all(max(0.05, deadline - _t.time()))
 
 
 @app.post("/api/convert/batch")          # static path BEFORE the param route
@@ -917,6 +920,10 @@ def batch_progress(batch_id: int) -> dict:
     """Poll batch conversion/acquisition progress (frontend calls every 2s).
     In-memory entries carry their own state once the worker finishes."""
     p = _batch_progress.get(batch_id)
+    if p is None:
+        # acquire-framework batches keep their own state (lithub/acquire/runner.py)
+        from .acquire import runner as _acquire_runner
+        p = _acquire_runner.progress(batch_id)
     if not p:
         row = db._conn.execute(
             "SELECT status, detail FROM jobs WHERE id=?",
@@ -1443,13 +1450,120 @@ def reclassify_library() -> dict:
 class AcquireBatchBody(BaseModel):
     paper_ids: list[int] = Field(min_length=1, max_length=50)
     convert: bool = False   # MinerU conversion per success is opt-in in batch
+    #: which acquisition chain to run (GET /api/acquire/chains). Absent = the
+    #: legacy OA-then-CDP loop below, unchanged.
+    chain: str | None = None
+    #: the asking page's UI build, only read for chains that run their own
+    #: batch (the CDP chain refuses a page that cannot show its panel)
+    ui: str | None = None
+
+
+# ------------- 设置:项目里全部开关,由用户在页面上决定 -------------
+# 纪律(用户 2026-12-07):启用 / 禁用不替用户决定。每个开关在 lithub/settings.py
+# (或链路的 SWITCHES)里登记一次,页面的「设置」窗口照它生成控件。
+
+class SettingsBody(BaseModel):
+    #: {配置键: 新值}。只接受登记过的开关;没登记的键如实拒绝,不悄悄写进配置
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+class SettingsResetBody(BaseModel):
+    keys: list[str] = Field(min_length=1, max_length=200)
+
+
+def _settings_note(action: str, keys: list[str], values: dict | None = None) -> None:
+    """在任务列表里留一行:改了哪些开关(密钥只记「已更新」,不记内容)。"""
+    from . import settings as settings_mod
+    parts = []
+    for key in keys:
+        sw = settings_mod.find(key, cfg)
+        if sw is None:
+            parts.append(key)
+        elif sw.kind == settings_mod.SECRET:
+            parts.append(f"{sw.label}:已更新")
+        else:
+            val = (values or {}).get(key, settings_mod.value(cfg, sw))
+            parts.append(f"{sw.label} = {json.dumps(val, ensure_ascii=False, default=str)[:80]}")
+    try:
+        db.create_job("settings", None, "done",
+                      f"{action}: " + ";".join(parts)[:300])
+    except Exception:
+        pass
+
+
+@app.get("/api/settings")
+def settings_get() -> dict:
+    """页面「设置」窗口的内容:全部开关(按分组),各带当前值、默认值与默认值的来历。"""
+    from . import settings as settings_mod
+    return settings_mod.snapshot(cfg)
+
+
+@app.post("/api/settings")
+def settings_apply(body: SettingsBody) -> dict:
+    """「应用 / 保存」:把改动写进 config/config.local.json(先留一份备份)并立即生效,
+    不用重启服务。先整体校验——有一项不合法就一项都不写,原因在 rejected 里逐项给出
+    {键: 原因}(所以校验失败也回 200:这不是传输错误,窗口要把原因标在对应控件旁边)。
+    响应的其余部分与 GET 相同;其中的 errors 始终只是「开关没加载出来」的列表。"""
+    from . import settings as settings_mod
+    try:
+        r = settings_mod.apply(cfg, body.values)
+    except ValueError as e:              # 配置文件本身不是合法 JSON 等
+        raise HTTPException(400, str(e))
+    except OSError as e:
+        raise HTTPException(500, f"写入配置失败:{type(e).__name__}: {e}")
+    if r["ok"]:
+        _settings_note("已应用", r["ok"], body.values)
+    return {**settings_mod.snapshot(cfg), "applied": r["ok"], "rejected": r["errors"]}
+
+
+@app.post("/api/settings/reset")
+def settings_reset(body: SettingsResetBody) -> dict:
+    """「恢复默认」:把这些键从本地配置里删掉,回到登记时声明的默认行为。"""
+    from . import settings as settings_mod
+    try:
+        r = settings_mod.reset(cfg, body.keys)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except OSError as e:
+        raise HTTPException(500, f"写入配置失败:{type(e).__name__}: {e}")
+    if r["ok"]:
+        _settings_note("已恢复默认", r["ok"], {})
+    return {**settings_mod.snapshot(cfg), "applied": r["ok"], "rejected": r["errors"]}
+
+
+@app.get("/api/acquire/chains")   # static path BEFORE /api/acquire/{paper_id}
+def acquire_chains() -> dict:
+    """The registered acquisition chains for the page's chain selector.
+
+    Rescans the hot-plug directory on every call, so a chain file dropped
+    there shows up without a restart. A chain that failed to load is listed
+    under `errors` with the reason - never silently missing."""
+    from . import acquire
+    try:
+        chains, errors = acquire.collect(cfg)
+    except Exception as e:          # the selector must not take the page down
+        chains = []
+        errors = [{"file": "lithub/acquire",
+                   "error": f"{type(e).__name__}: {e}"}]
+    return {"chains": [acquire.describe(c, cfg) for c in chains],
+            "default_chain": cfg.get("acquire.default_chain") or "multisource",
+            "fallback": bool(cfg.get("acquire.fallback", True)),
+            "extensions_dir": str(acquire.registry.extensions_dir(cfg)),
+            "errors": errors}
 
 
 @app.post("/api/acquire/batch")   # static path BEFORE /api/acquire/{paper_id}
 def acquire_batch(body: AcquireBatchBody) -> dict:
-    """Batch acquisition (OA-first per paper) in a background thread.
-    Progress: GET /api/batch-progress/{batch_id} (same poll endpoint as
-    batch MD conversion)."""
+    """Batch acquisition in a background thread. Progress: GET
+    /api/batch-progress/{batch_id} (same poll endpoint as batch MD
+    conversion).
+
+    With `chain` (the page's chain selector): run that one chain through the
+    acquire framework (lithub/acquire) - every file passes the same
+    completeness / is-this-the-paper gate before it is landed. Without it:
+    the legacy OA-then-CDP loop, unchanged."""
+    if body.chain:
+        return _start_chain_batch(body)
     batch_id = db.create_job("batch_acquire", None, "running",
                              f"total={len(body.paper_ids)} done=0")
     _batch_progress[batch_id] = {
@@ -1462,6 +1576,17 @@ def acquire_batch(body: AcquireBatchBody) -> dict:
         daemon=True).start()
     return {"batch_id": batch_id, "total": len(body.paper_ids),
             "progress": f"/api/batch-progress/{batch_id}"}
+
+
+@app.post("/api/acquire/batch/{batch_id}/cancel")
+def acquire_batch_cancel(batch_id: int) -> dict:
+    """Stop a chain-framework batch: the paper being fetched is finished, the
+    rest are marked `cancelled`. (CDP batches have their own 「结束整批」
+    button in the task panel and are not stopped here.)"""
+    from .acquire import runner as _acquire_runner
+    if not _acquire_runner.cancel(batch_id):
+        raise HTTPException(404, f"batch {batch_id} is not running")
+    return {"batch_id": batch_id, "state": "cancelling"}
 
 
 def _acquire_batch_run(batch_id: int, paper_ids: list[int], convert: bool) -> None:
@@ -1502,6 +1627,30 @@ def _acquire_batch_run(batch_id: int, paper_ids: list[int], convert: bool) -> No
     _batch_progress[batch_id]["state"] = "done"
     db._conn.execute("UPDATE jobs SET status='done' WHERE id=?", (batch_id,))
     db._conn.commit()
+
+
+def _start_chain_batch(body: AcquireBatchBody) -> dict:
+    """POST /api/acquire/batch with a `chain`: run ONE named acquisition
+    chain (lithub/acquire). The page sequences chains itself and calls this
+    once per chain with the papers still missing a pdf."""
+    from . import acquire
+    from .connectors.base import NotConfigured
+    chain = acquire.get(body.chain, cfg)
+    if chain is None:
+        raise HTTPException(404, (
+            f"没有名为 '{body.chain}' 的获取链路;"
+            "GET /api/acquire/chains 列出全部已注册的链路"))
+    try:
+        if chain.EXECUTION == acquire.CHAIN:
+            return chain.run_batch(body.paper_ids, body.ui)
+        return acquire.runner.start(
+            chain, body.paper_ids, cfg=cfg, db=db, skip_group=SKIP_GROUP,
+            convert_hook=_convert_one if body.convert else None,
+            log=lambda text: _append_batch_log(cfg, text))
+    except NotConfigured as e:
+        job_id = db.create_job("batch_acquire", None, "not_configured",
+                               f"chain={chain.NAME}: {e}"[:300])
+        raise HTTPException(501, f"{e} (job #{job_id})")
 
 
 @app.post("/api/acquire/{paper_id}")
@@ -1703,9 +1852,13 @@ def _write_unsupported_report(cfg_obj, batch_id: int, st: dict) -> None:
         pass
 
 
-@app.post("/api/cdp/batch")
-def cdp_batch(body: CdpBatchBody) -> dict:
-    """Batch PDF download via visible CDP-controlled Chrome.
+def _start_cdp_batch(paper_ids: list[int], ui: str | None) -> dict:
+    """Start ONE CDP batch: eligibility, single-flight, background worker.
+
+    The whole body of POST /api/cdp/batch lives here so that the "cdp"
+    acquisition chain (lithub/acquire/chains/cdp.py) can start exactly the same
+    batch - the page's chain selector sequences chains, and a CDP batch must
+    keep every rule below whichever button started it.
 
     Eligibility: kind in {article, conference, thesis} AND no pdf yet
     (PPT/other kinds are never auto-downloaded). Runs in a background
@@ -1721,11 +1874,19 @@ def cdp_batch(body: CdpBatchBody) -> dict:
     import threading
     import time as _t
 
-    if body.ui != _ui_build():
+    if ui != _ui_build():
         raise HTTPException(409, (
             "本页面的前端是旧版(或不是本服务发出的页面),新版任务面板无法显示。"
             "请按 Ctrl+F5 刷新页面后重试。"
-            f"(页面版本 {body.ui or '未知'} / 后端版本 {_ui_build()})"))
+            f"(页面版本 {ui or '未知'} / 后端版本 {_ui_build()})"))
+
+    # 没有一篇够格的请求不该惊动任何东西:不取消正在跑的批次、不建任务、更不拉起
+    # Chrome。以前空批次也会先 downloader.start() 再遍历空列表——窗口白弹一下、
+    # 登录资料目录被白写一遍(2026-12-07 实测)。页面的链路编排让「回退到 CDP 但
+    # 剩下的都不够格」很常见,所以必须赶在单飞逻辑之前就停下。
+    eligible, rejected = _cdp_eligible(paper_ids)
+    if not eligible:
+        return _cdp_nothing_to_do(rejected)
 
     for st in _cdp_batches.values():
         if st.get("state") == "running":
@@ -1742,6 +1903,30 @@ def cdp_batch(body: CdpBatchBody) -> dict:
             409, "上一个 CDP 批次仍在收尾(下载中的文件不中断),请稍候几秒重试;"
                  "或点击右上角「关闭后台服务」后重新启动")
 
+    # 等旧批次收尾的那几秒里它可能刚好落地了 PDF:开跑前再算一遍
+    eligible, rejected = _cdp_eligible(paper_ids)
+    if not eligible:
+        return _cdp_nothing_to_do(rejected)
+
+    batch_id = db.create_job("batch_cdp", None, "running",
+                             f"total={len(eligible)} done=0")
+    _cdp_batches[batch_id] = _new_cdp_state(eligible)
+    threading.Thread(target=_cdp_batch_run, args=(batch_id, eligible),
+                     daemon=True).start()
+    return {"batch_id": batch_id, "eligible": eligible, "rejected": rejected,
+            "progress": f"/api/cdp/batch/{batch_id}/progress"}
+
+
+def _cdp_nothing_to_do(rejected: list[dict]) -> dict:
+    """Answer of a CDP batch request in which no paper is eligible: nothing was
+    started, so there is no batch_id and no progress to poll."""
+    return {"batch_id": None, "eligible": [], "rejected": rejected,
+            "progress": None}
+
+
+def _cdp_eligible(paper_ids: list[int]) -> tuple[list[int], list[dict]]:
+    """(eligible, rejected): which papers a CDP batch may try. Pure lookup - no
+    side effects, which is why _start_cdp_batch can call it twice."""
     eligible, rejected = [], []
     marked = db.skipped_paper_ids()      # per-paper memory, never per publisher
     # The "不可获取-无权限/需付费" group IS the human's archive of papers that
@@ -1750,7 +1935,7 @@ def cdp_batch(body: CdpBatchBody) -> dict:
     # papers the user had already archived (2026-10-19, paper #271).
     skip_gid = db.group_id_by_name(SKIP_GROUP)
     archived = set(db.group_paper_ids(skip_gid)) if skip_gid else set()
-    for pid in body.paper_ids:
+    for pid in paper_ids:
         row = db.paper_row(pid)
         if not row:
             rejected.append({"paper_id": pid, "reason": "not_found"})
@@ -1773,13 +1958,14 @@ def cdp_batch(body: CdpBatchBody) -> dict:
                              "(从该分组移除后可重试)"})
         else:
             eligible.append(pid)
-    batch_id = db.create_job("batch_cdp", None, "running",
-                             f"total={len(eligible)} done=0")
-    _cdp_batches[batch_id] = _new_cdp_state(eligible)
-    threading.Thread(target=_cdp_batch_run, args=(batch_id, eligible),
-                     daemon=True).start()
-    return {"batch_id": batch_id, "eligible": eligible, "rejected": rejected,
-            "progress": f"/api/cdp/batch/{batch_id}/progress"}
+    return eligible, rejected
+
+
+@app.post("/api/cdp/batch")
+def cdp_batch(body: CdpBatchBody) -> dict:
+    """Batch PDF download via visible CDP-controlled Chrome (the human-verification
+    panel lives with the batch). The rules are in _start_cdp_batch."""
+    return _start_cdp_batch(body.paper_ids, body.ui)
 
 
 def _ui_build() -> str:
@@ -2552,6 +2738,10 @@ def api_shutdown() -> dict:
     line); the user's own Chrome is never touched."""
     import threading
     import time as _t
+
+    # chain-framework batches stop after the paper they are on (lithub/acquire)
+    from .acquire import runner as _acquire_runner
+    _acquire_runner.cancel_all()
 
     for st in _cdp_batches.values():
         st["cancelled"] = True

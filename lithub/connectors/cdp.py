@@ -926,19 +926,24 @@ class CdpDownloader:
         return pdfcheck.is_complete(path)
 
     @staticmethod
-    def _http_fetch_pdf(url: str, download_dir: Path) -> tuple[Path | None, str]:
+    def _http_fetch_pdf(url: str, download_dir: Path,
+                        trust_env: bool = False) -> tuple[Path | None, str]:
         """Direct HTTP fetch for OA pdf urls (verified by magic bytes).
         Returns (path, failure_reason) — path is None on any failure so the
-        caller can fall back to clicking; the reason must stay visible."""
+        caller can fall back to clicking; the reason must stay visible.
+
+        trust_env=False is the default and what every publisher plugin gets:
+        NEVER inherit HTTP(S)_PROXY from the environment, because institution
+        access is granted by institutional IP, and a foreign exit makes OA /
+        publisher endpoints answer HTML or the wrong page. Live 2026-11-08:
+        J-STAGE returned non-PDF through the Clash env proxy, so the plugin
+        fell back to clicking and waited out its window.
+        The acquire chain passes the user's 「设置」 switch here: whether OA
+        downloads honour the system / environment proxy is the user's call."""
         try:
             import requests
-            # NEVER inherit HTTP(S)_PROXY from the environment: institution
-            # access is granted by institutional IP, and a foreign exit makes OA /
-            # publisher endpoints answer HTML or the wrong page. Live
-            # 2026-11-08: J-STAGE returned non-PDF through the Clash env proxy,
-            # so the plugin fell back to clicking and waited out its window.
             sess = requests.Session()
-            sess.trust_env = False
+            sess.trust_env = trust_env
             with sess.get(url, stream=True, timeout=(15, 180),
                           headers={"User-Agent":
                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
@@ -1172,3 +1177,11 @@ class CdpDownloader:
             return out
         finally:
             ws.close()
+
+
+def pdf_matches_document(path: Path, doi: str, title: str) -> bool:
+    """Module-level "is this THE paper" check for callers that have no
+    downloader: lithub/acquire/runner.py gates EVERY acquisition chain with it,
+    so a file fetched over plain HTTP is held to the same rule as one delivered
+    by a publisher plugin. Same logic as CdpDownloader._pdf_matches_document."""
+    return CdpDownloader._pdf_matches_document(CdpDownloader, path, doi, title)

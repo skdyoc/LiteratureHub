@@ -17,6 +17,11 @@ def isolated(monkeypatch, tmp_path):
     import lithub.main as m
     d = db_mod.Database(tmp_path / "gate.db")
     monkeypatch.setattr(m, "db", d)
+    # The gate also logs "needs a human decision" through the module-level cfg,
+    # i.e. into the REAL data/cdp_batch_errors.log - a fake batch id with a
+    # real timestamp in the user's diagnostic log on every test run
+    # (noticed 2026-12-07: two "batch #9006" lines from two full runs).
+    monkeypatch.setattr(m, "_append_batch_log", lambda *a, **k: None)
     before = set(_cdp_batches)
     yield d
     for bid in set(_cdp_batches) - before:

@@ -18,7 +18,9 @@ echo === LiteratureHub start ===
 
 rem ---- 1. resolve a WORKING python (Store stub passes `where` but fails) ----
 set "PY="
-python --version >nul 2>nul && set "PY=python"
+rem deployed copy: prefer the project venv created during setup
+if exist "%~dp0.venv\Scripts\python.exe" set "PY=%~dp0.venv\Scripts\python.exe"
+if not defined PY ( python --version >nul 2>nul && set "PY=python" )
 if not defined PY ( py -3 --version >nul 2>nul && set "PY=py -3" )
 if not defined PY ( if exist "%USERPROFILE%\anaconda3\python.exe" set "PY=%USERPROFILE%\anaconda3\python.exe" )
 if not defined PY ( if exist "%USERPROFILE%\miniconda3\python.exe" set "PY=%USERPROFILE%\miniconda3\python.exe" )
@@ -41,50 +43,16 @@ if errorlevel 1 (
   if errorlevel 1 ( echo [ERROR] dependency check still failing after install & pause & exit /b 1 )
 )
 
-rem ---- 3. real port from config -------------------------------------------
-for /f %%p in ('%PY% -c "from lithub.config import Config; print(Config.load().get(\"app.port\"))"') do set PORT=%%p
-if "%PORT%"=="" set PORT=8765
-
-rem ---- 4. already running? just open the browser ---------------------------
-powershell -NoProfile -Command "try{Invoke-WebRequest -UseBasicParsing -Uri http://127.0.0.1:%PORT%/api/stats -TimeoutSec 2|Out-Null;exit 0}catch{exit 1}" >nul 2>nul
-if %errorlevel%==0 (
-  echo server already running on port %PORT%
-  start "" http://127.0.0.1:%PORT%/
-  exit /b 0
+rem ---- 3. run: everything else is lithub.desktop --------------------------
+rem Same order as before, in one program: is the service already running? ->
+rem first-run db + import -> serve -> open the interface. Which interface opens
+rem (desktop app window / browser page) is the user's setting "启动后打开哪个界面"
+rem (in the settings window); override it for one launch with e.g.
+rem     start.bat --ui browser
+%PY% -m lithub.desktop %*
+if errorlevel 1 (
+  echo.
+  echo [ERROR] LiteratureHub stopped with an error - see the lines above.
+  pause & exit /b 1
 )
-
-rem ---- 5. first-run: create db + import default root if configured ---------
-%PY% scripts\first_run.py
-if errorlevel 1 ( echo [ERROR] first-run bootstrap failed & pause & exit /b 1 )
-
-rem ---- 6. start server (decoupled console), wait for readiness, open -------
-for /f "usebackq delims=" %%i in (`%PY% -c "import sys; print(sys.executable)"`) do set "PYEXE=%%i"
-if not defined PYEXE goto fallbackstart
-powershell -NoProfile -Command "Start-Process -FilePath '%PYEXE%' -ArgumentList @('-m','uvicorn','lithub.main:app','--host','127.0.0.1','--port','%PORT%') -WorkingDirectory '%CD%'" >nul 2>nul
-if errorlevel 1 goto fallbackstart
-goto waitloop
-
-:fallbackstart
-start "LiteratureHub server - Ctrl+C here to stop" cmd /c %PY% -m uvicorn lithub.main:app --host 127.0.0.1 --port %PORT%
-
-:waitloop
-echo waiting for http://127.0.0.1:%PORT%/api/stats ...
-set /a TRIES=0
-powershell -NoProfile -Command "try{Invoke-WebRequest -UseBasicParsing -Uri http://127.0.0.1:%PORT%/api/stats -TimeoutSec 2|Out-Null;exit 0}catch{exit 1}" >nul 2>nul
-if %errorlevel%==0 goto ready
-set /a TRIES+=1
-if %TRIES% GEQ 30 goto fail
-ping -n 3 127.0.0.1 >nul
-goto waitloop
-
-:ready
-echo server is ready (its console window keeps running; Ctrl+C there to stop).
-start "" http://127.0.0.1:%PORT%/
 exit /b 0
-
-:fail
-echo [ERROR] server did not become ready within 60 seconds.
-echo         Try starting it manually:
-echo         %PY% -m uvicorn lithub.main:app --host 127.0.0.1 --port %PORT%
-pause
-exit /b 1

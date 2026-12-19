@@ -8,6 +8,11 @@ const state = {
   sort: "updated_desc",
   selectedId: null,
   checked: new Set(),   // phase-5: multi-select paper ids
+  // 获取链路(可插拔的取 PDF 方式,lithub/acquire/):下拉框里的选项与当前选择
+  chains: [],
+  chain: null,
+  chainDefault: "multisource",
+  chainFallbackDefault: true,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -245,20 +250,404 @@ $("#bk-md").addEventListener("click", async () => {
   await loadStats(); await loadPapers();
 });
 
-/* ---- phase-8: batch acquire (OA-first) with progress ---- */
-$("#bk-acquire")?.addEventListener("click", async () => {
-  const ids = [...state.checked];
+/* ---- 获取链路:可插拔的取 PDF 方式(lithub/acquire/) ----------------------
+   取 PDF 的方式叫「获取链路」。页面上选中的先走;勾了「失败后换下一条」时,前一条
+   没拿到的文献自动交给后面的链路。每条链路用自己惯常的界面:纯 HTTP 的(多源下载,
+   以及以后新增的)走下面的进度条;需要人在任务面板里做决定的(CDP)走 startCdpBatch。
+   顺序只在这段 JS 里排,后端每次只跑一条链路 —— 每条链路自己的批次语义(CDP 的
+   单飞、任务面板、跳过/记住)因此原封不动。 */
+
+const CHAIN_LS = { chain: "lh.acquire.chain", fallback: "lh.acquire.fallback",
+                   ask: "lh.acquire.ask" };
+const VIA_LABEL = { unpaywall: "Unpaywall", openalex: "OpenAlex", scihub: "Sci-Hub",
+                    mdpi: "MDPI", publisher: "出版商网站" };
+
+function lsGet(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    return v === null ? fallback : v;
+  } catch { return fallback; }
+}
+
+function lsSet(key, value) {
+  try { localStorage.setItem(key, String(value)); } catch { /* 隐私模式等 */ }
+}
+
+let _chainErrKey = "";   // 上次报过的链路加载错误:同样的错误不反复弹
+
+/* keep=true:请求失败时保留上次的链路列表(发起前的静默重扫用,网络抖一下
+   不该把下拉框清空);默认(页面启动)失败则清空,按钮退回原来的 OA→CDP 行为 */
+async function loadChains(opts = {}) {
+  try {
+    const r = await api("/api/acquire/chains");
+    state.chains = r.chains || [];
+    state.chainDefault = r.default_chain || "multisource";
+    state.chainFallbackDefault = !!r.fallback;
+    const errs = r.errors || [];
+    const key = errs.map((e) => `${e.file}|${e.error}`).join("\n");
+    if (errs.length && key !== _chainErrKey) {
+      toast("有获取链路没加载成功(其余链路不受影响): " +
+            errs.map((e) => `${e.file} — ${e.error}`).join(" | "), true);
+    }
+    _chainErrKey = key;
+  } catch (e) {
+    if (!opts.keep) state.chains = [];
+  }
+  renderChainBar();
+}
+
+function renderChainBar() {
+  const sel = $("#chain-select");
+  if (!sel) return;
+  // 没有链路可选(后端没有这个接口或服务异常)时整栏收起,不留一个空下拉框
+  $("#chainbar").hidden = !state.chains.length;
+  const saved = lsGet(CHAIN_LS.chain, null);
+  const has = (n) => state.chains.some((c) => c.name === n);
+  // 记住的链路被删了(热插拔文件拿走)就退回默认值,不让下拉框停在空选项上
+  const current = has(saved) ? saved
+    : has(state.chainDefault) ? state.chainDefault
+    : (state.chains[0] || {}).name || null;
+  state.chain = current;
+  sel.innerHTML = state.chains.map((c) =>
+    `<option value="${esc(c.name)}"${c.name === current ? " selected" : ""}>` +
+    `${esc(c.label)}${c.configured ? "" : " [未配置]"}</option>`).join("");
+  sel.title = state.chains.map((c) =>
+    `${c.label}${c.built_in ? "" : "(热插拔链路)"}\n  ${c.summary || ""}` +
+    (c.configured ? "" : `\n  未配置:${c.note || ""}`) +
+    (c.configured && c.note ? `\n  提示:${c.note}` : "")).join("\n\n");
+  $("#chain-fallback").checked =
+    lsGet(CHAIN_LS.fallback, state.chainFallbackDefault ? "1" : "0") === "1";
+  $("#chain-ask").checked = lsGet(CHAIN_LS.ask, "0") === "1";
+  const cur = state.chains.find((c) => c.name === current);
+  $("#chain-note").textContent = !cur ? "" :
+    !cur.configured ? `当前链路未配置:${cur.note || "见下拉框说明"}` : (cur.note || "");
+  // 文献页的「获取PDF」走的就是这里选中的链路,悬停时说清楚是哪一条
+  const dl = $("#b-download");
+  if (dl) {
+    dl.title = cur
+      ? `按顶栏「获取链路」的选择来取(当前:${cur.label}${$("#chain-fallback").checked ? ",失败后换下一条" : ""})`
+      : "获取这篇文献的 PDF";
+  }
+}
+
+$("#chain-select")?.addEventListener("change", (e) => {
+  lsSet(CHAIN_LS.chain, e.target.value);
+  renderChainBar();
+});
+$("#chain-fallback")?.addEventListener("change", (e) => {
+  lsSet(CHAIN_LS.fallback, e.target.checked ? "1" : "0");
+  renderChainBar();
+});
+$("#chain-ask")?.addEventListener("change", (e) =>
+  lsSet(CHAIN_LS.ask, e.target.checked ? "1" : "0"));
+/* 热插拔目录里新放/改了链路文件:点这里重新扫描,不用重启服务 */
+$("#chain-refresh")?.addEventListener("click", async () => {
+  const before = state.chains.length;
+  await loadChains({ keep: true });
+  if (state.chains.length !== before) {
+    toast(`已重新扫描获取链路:现在 ${state.chains.length} 条(之前 ${before} 条)`);
+  }
+});
+
+/* 选中链路 + (回退 ? 其余链路按列出顺序) */
+function chainOrder(pick) {
+  const order = [pick.chain];
+  if (pick.fallback) {
+    // 回退只走配置好的链路:没配置的点了也只会得到一条 501
+    for (const c of state.chains) {
+      if (c.name !== pick.chain && c.configured) order.push(c.name);
+    }
+  }
+  return order.map((n) => state.chains.find((c) => c.name === n)).filter(Boolean);
+}
+
+/* 「每次发起前先问我」的弹窗:返回 {chain, fallback},取消返回 null。
+   下面带几个最常用的下载开关(各链路声明了 quick 的那些):在这里改了,点「开始」才
+   保存进「设置」,点取消不保存;其余开关走「更多选项…」(同一个设置窗口)。 */
+function askChainDialog(count) {
+  return new Promise((resolve) => {
+    const cur = state.chain || state.chainDefault;
+    const fb = $("#chain-fallback").checked;
+    const m = document.createElement("div");
+    m.className = "modal";
+    m.innerHTML = `
+      <div class="modal-box" style="max-width:560px">
+        <div class="modal-head"><b>获取全文(共 ${count} 篇):先走哪条链路?</b>
+          <button id="ca-close" title="取消">✕</button></div>
+        <div style="padding:14px 14px 4px">
+          ${state.chains.map((c) => `
+            <label class="chain-opt">
+              <input type="radio" name="ca-chain" value="${esc(c.name)}"${c.name === cur ? " checked" : ""}>
+              <b>${esc(c.label)}</b>${c.built_in ? "" : '<span class="chip" style="margin-left:6px">热插拔</span>'}
+              ${c.summary ? `<span class="chain-sum">${esc(c.summary)}</span>` : ""}
+              ${c.configured ? "" : `<span class="chain-warn">未配置:${esc(c.note || "")}</span>`}
+              ${c.configured && c.note ? `<span class="chain-tip">${esc(c.note)}</span>` : ""}
+            </label>`).join("")}
+          <label style="display:block;margin:10px 0 4px;font-size:13px">
+            <input type="checkbox" id="ca-fallback"${fb ? " checked" : ""}> 这条失败后自动换下一条
+          </label>
+          <div class="ca-opts">
+            <div class="ca-opts-head">下载选项 <span class="ca-opts-tip">(在这里改的,点「开始」才保存到设置)</span>
+              <button id="ca-more" class="qs" title="打开设置窗口,改其余的下载开关(Sci-Hub 的超时与重试、代理与 VPN、镜像列表…)">更多选项…</button></div>
+            <div id="ca-quick" class="ca-quick">正在读取…</div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button id="ca-cancel">取消</button>
+          <button id="ca-ok">开始</button>
+        </div>
+      </div>`;
+    document.body.appendChild(m);
+    let quick = [];            // {key, label, base}:声明了 quick 的开关,base = 设置里的当前值
+    const touched = new Map(); // 在这个弹窗里拨过的:key -> 勾 / 不勾
+    const renderQuick = () => {
+      m.querySelector("#ca-quick").innerHTML = quick.length ? quick.map((q) =>
+        `<label class="ca-q"><input type="checkbox" data-key="${esc(q.key)}"` +
+        `${(touched.has(q.key) ? touched.get(q.key) : q.base) ? " checked" : ""}> ` +
+        `${esc(q.label)}</label>`).join("")
+        : '<span class="ca-opts-tip">没有可调的下载选项</span>';
+    };
+    const loadQuick = async () => {
+      try {
+        const d = await api("/api/settings");
+        const seen = new Set();
+        quick = [];
+        for (const g of d.groups || []) {
+          for (const s of g.switches || []) {
+            if (s.quick && s.kind === "bool" && !seen.has(s.key)) {
+              seen.add(s.key);
+              quick.push({ key: s.key, label: s.label, base: !!s.value });
+            }
+          }
+        }
+        // 基准变了(设置窗口里应用过):拨的值已经与新基准一致的,就不算拨过了;
+        // 其余的保留——从「更多选项…」回来,不能让用户刚才拨的白拨
+        for (const [k, v] of touched) {
+          const q = quick.find((x) => x.key === k);
+          if (!q || q.base === v) touched.delete(k);
+        }
+        renderQuick();
+      } catch {
+        m.querySelector("#ca-quick").textContent = "下载选项读取失败(不影响获取全文)";
+      }
+    };
+    m.querySelector("#ca-quick").addEventListener("change", (e) => {
+      const el = e.target.closest("input[data-key]");
+      if (!el) return;
+      const q = quick.find((x) => x.key === el.dataset.key);
+      if (q && el.checked === q.base) touched.delete(el.dataset.key);
+      else touched.set(el.dataset.key, el.checked);
+    });
+    /* 设置窗口里点了应用 / 保存:这里的勾跟着更新 */
+    const onSettings = () => loadQuick();
+    document.addEventListener("lh:settings", onSettings);
+    loadQuick();
+    const close = (v) => {
+      document.removeEventListener("lh:settings", onSettings);
+      m.remove();
+      resolve(v);
+    };
+    m.querySelector("#ca-close").onclick = () => close(null);
+    m.querySelector("#ca-cancel").onclick = () => close(null);
+    m.querySelector("#ca-more").onclick = () => openSettings("多源下载");
+    m.querySelector("#ca-ok").onclick = async () => {
+      const ok = m.querySelector("#ca-ok");
+      ok.disabled = true;
+      try {
+        const changed = {};      // 只提交在这个弹窗里拨过的
+        for (const [k, v] of touched) {
+          if (quick.some((x) => x.key === k)) changed[k] = v;
+        }
+        if (Object.keys(changed).length) {
+          const r = await api("/api/settings", {
+            method: "POST", body: JSON.stringify({ values: changed }) });
+          const errs = Object.values(r.rejected || {});
+          if (errs.length) { toast("下载选项没有保存起来: " + errs.join("; "), true); return; }
+          touched.clear();
+          document.dispatchEvent(new CustomEvent("lh:settings"));
+        }
+      } catch (e) {
+        toast(friendlyApiError(e, "保存下载选项"), true);
+        return;
+      } finally {
+        ok.disabled = false;
+      }
+      // 开关可能改变某条链路「是否已配置」,链路列表按最新的算
+      await loadChains({ keep: true });
+      close({
+        chain: (m.querySelector("input[name=ca-chain]:checked") || {}).value || cur,
+        fallback: !!m.querySelector("#ca-fallback").checked,
+      });
+    };
+  });
+}
+
+/* 一条纯 HTTP 链路:后端逐篇取、过闸、入库,这里只管进度条。
+   返回 {downloaded: Map(pid -> 来源), rejected, eligible, stopped} */
+async function runFrameworkChain(chain, ids) {
+  const got = new Map();
+  const rejected = [];
+  const eligible = [];
+  const chunks = chunkList(ids);
+  let shown = false, stopped = false, lost = false;
+  for (let c = 0; c < chunks.length; c++) {
+    if (stopped) break;       // 用户在上一段点了「停止」:后面的分块不再发
+    const base = c * BATCH_CHUNK;
+    let resp;
+    try {
+      resp = await api("/api/acquire/batch", {
+        method: "POST", body: JSON.stringify({ paper_ids: chunks[c], chain: chain.name }) });
+    } catch (e) {
+      hideProgressModal();
+      setProgressStop(null);
+      // 501 = 这条链路没配置好(原因在消息里);不是临时故障,后面的分块不必再试
+      toast(`「${chain.label}」没有启动: ${friendlyApiError(e, "获取全文")}`, true);
+      break;
+    }
+    rejected.push(...(resp.rejected || []));
+    eligible.push(...(resp.eligible || []));
+    if (!resp.total) continue;
+    if (!shown) {
+      shown = true;
+      // 分块时用总数;单块时用真正合格的篇数(被排除的不该让进度条到不了头)
+      showProgressModal(`获取全文 · ${chain.label}`,
+                        chunks.length > 1 ? ids.length : resp.total);
+    }
+    const grand = chunks.length > 1 ? ids.length : resp.total;
+    setProgressStop(async () => {
+      if (!confirm(`停止「${chain.label}」这一批?\n正在处理的一篇会做完,其余不再获取。`)) return;
+      stopped = true;
+      try {
+        await api(`/api/acquire/batch/${resp.batch_id}/cancel`, { method: "POST" });
+        toast("已请求停止:当前这篇处理后结束");
+      } catch (e) { toast("停止失败: " + e.message, true); }
+    });
+    await new Promise((resolve) => {
+      const timer = setInterval(async () => {
+        try {
+          const p = await api(`/api/batch-progress/${resp.batch_id}`);
+          updateProgressModal(base + p.done, grand, p.items || {}, p.current,
+                              p.sources || {});
+          if (p.state === "done") {
+            clearInterval(timer);
+            for (const [pid, st] of Object.entries(p.items || {})) {
+              if (st === "downloaded") got.set(+pid, (p.sources || {})[pid] || chain.name);
+            }
+            resolve();
+          }
+        } catch (e) {
+          if (e.status === 404) {     // 批次状态没了(服务重启过):等不出结果
+            clearInterval(timer);
+            lost = true;
+            resolve();
+          }
+          /* 其余是瞬时故障,下一轮再问 */
+        }
+      }, 2000);
+    });
+  }
+  setProgressStop(null);
+  hideProgressModal();
+  if (lost) toast("批次的进度查不到了(后台服务可能重启过),这一段不再等待", true);
+  return { downloaded: got, rejected, eligible, stopped };
+}
+
+/* 一条自带任务面板的链路(CDP):整批交给 startCdpBatch,等它结束 */
+async function runPanelChain(chain, ids) {
+  const r = await startCdpBatch(ids, { orchestrated: true });
+  return { downloaded: new Map((r.downloaded || []).map((pid) => [pid, "publisher"])),
+           rejected: r.rejected || [], eligible: r.eligible || [],
+           stopped: !!r.cancelled };
+}
+
+/* 入口:按选中的顺序逐条跑链路,每条跑完把还没拿到 PDF 的交给下一条 */
+async function acquireWithChains(ids) {
+  if (!ids.length) { toast("请先勾选要获取全文的文献"); return; }
+  // 发起前重扫一遍链路(只是读本地目录):热插拔目录里新放的链路马上可选,
+  // 被拿走的也不会再被选中
+  await loadChains({ keep: true });
   const rows = await api("/api/papers");
   const todo = ids.filter((id) =>
     (rows.find((r) => r.id === id) || {}).pdf_status !== "available");
   if (!todo.length) { toast("所选文献均已有 PDF,无需获取"); return; }
+  if (!state.chains.length) return legacyAcquire(todo);   // 老后端:保持原行为
+
+  let pick = { chain: state.chain, fallback: $("#chain-fallback").checked };
+  let asked = false;
+  if ($("#chain-ask").checked) {
+    const chosen = await askChainDialog(todo.length);
+    if (!chosen) return;                    // 用户点了取消
+    pick = chosen;
+    asked = true;
+    // 这次的选择同样记住:下次下拉框默认就是它
+    lsSet(CHAIN_LS.chain, pick.chain);
+    lsSet(CHAIN_LS.fallback, pick.fallback ? "1" : "0");
+    renderChainBar();
+  }
+  const order = chainOrder(pick);
+  if (!order.length) return legacyAcquire(todo);
+  // 单篇(文献页的「获取PDF」)直接开始,与原来的「下载PDF」一致;多篇才确认一次
+  if (!asked && todo.length > 1 && !confirm(
+        `将对 ${todo.length} 篇获取全文,依次尝试:` +
+        `${order.map((c) => `「${c.label}」`).join(" → ")}。继续?`)) return;
+
+  const got = new Map();           // pid -> {chain, via}
+  const rejected = new Map();      // pid -> 原因(不合格的文献)
+  const tried = new Set();         // 至少交给过某条链路的文献
+  for (const chain of order) {
+    const remaining = todo.filter((id) => !got.has(id));
+    if (!remaining.length) break;
+    const r = chain.execution === "chain"
+      ? await runPanelChain(chain, remaining)
+      : await runFrameworkChain(chain, remaining);
+    for (const [pid, via] of r.downloaded) got.set(pid, { chain: chain.label, via });
+    for (const x of r.rejected) rejected.set(x.paper_id, x.reason);
+    for (const pid of r.eligible) tried.add(pid);
+    if (r.stopped) break;          // 用户主动停止:整个序列停下,不再回退
+  }
+
+  const viaCount = {};
+  for (const v of got.values()) viaCount[v.via] = (viaCount[v.via] || 0) + 1;
+  const viaText = Object.entries(viaCount)
+    .map(([v, n]) => `${VIA_LABEL[v] || v} ${n}`).join(" / ");
+  let msg = `获取全文完成:成功 ${got.size} / ${todo.length} 篇` +
+            (viaText ? `(${viaText})` : "");
+  const miss = todo.length - got.size;
+  if (miss) {
+    msg += `;未获取 ${miss} 篇`;
+    // 哪些是任何链路都没尝试的(无 DOI、已归档、被记住…),原因在此一并给出;
+    // 尝试过但没拿到的,逐篇原因在「任务」列表里
+    const notTried = [...rejected.keys()].filter((pid) => !got.has(pid) && !tried.has(pid));
+    if (notTried.length) {
+      msg += `,其中 ${notTried.length} 篇没有尝试:` +
+             [...new Set(notTried.map((pid) => rejectText(rejected.get(pid))))].join(";");
+    }
+  }
+  toast(msg, miss > 0);
+  loadStats(); loadPapers(); loadGroups(); loadJobs();
+  if (state.selectedId !== null && ids.includes(state.selectedId)) {
+    selectPaper(state.selectedId);
+  }
+}
+
+/* 批次资格过滤的原因:后端给的是固定的英文串,汇总里换成中文 */
+const REJECT_LABEL = {
+  "not_found": "记录已不存在",
+  "pdf already available": "已有 PDF",
+  "no doi": "没有 DOI",
+};
+function rejectText(why) {
+  const kind = /^kind=(\S+) not in /.exec(String(why));
+  if (kind) return `文献类型「${kind[1]}」不在可下载范围`;
+  return REJECT_LABEL[why] || why;
+}
+
+/* 老行为(后端没有链路接口时的退路):一次批量请求,OA 优先、失败转 CDP */
+async function legacyAcquire(todo) {
   const chunks = chunkList(todo);
-  const splitNote = chunks.length > 1 ? `，将分 ${chunks.length} 批获取` : "";
+  const splitNote = chunks.length > 1 ? `,将分 ${chunks.length} 批获取` : "";
   if (!confirm(`将对 ${todo.length} 篇批量获取全文(OA 优先,失败转 CDP;后台执行,每篇约 10-120 秒${splitNote})。继续?`)) return;
   showProgressModal("批量获取全文", todo.length);
-  if (chunks.length > 1) {
-    toast(`共 ${todo.length} 篇，将分 ${chunks.length} 批获取(每批 ≤${BATCH_CHUNK})`);
-  }
   // sequential chunks: one background batch at a time (API-friendlier)
   for (let c = 0; c < chunks.length; c++) {
     const base = c * BATCH_CHUNK;
@@ -280,7 +669,9 @@ $("#bk-acquire")?.addEventListener("click", async () => {
   }
   hideProgressModal();
   loadStats(); loadPapers();
-});
+}
+
+$("#bk-acquire")?.addEventListener("click", () => acquireWithChains([...state.checked]));
 
 /* shared: poll /api/batch-progress/{id} until done */
 function pollBatchProgress(batchId, onDone) {
@@ -298,9 +689,10 @@ function pollBatchProgress(batchId, onDone) {
 
 /* ---- phase-8 §4: CDP batch download with human-verification gates ---- */
 
-/* Shared by the toolbar batch button and the single-paper "下载PDF (CDP)"
-   button - the single path goes through the SAME batch pipeline so it gets
-   the per-domain human-verification modal too. */
+/* Shared by the toolbar CDP batch button, the page's chain sequencer
+   (acquireWithChains -> runPanelChain, which also covers the single-paper
+   "获取PDF" button) and nothing else - every path goes through the SAME batch
+   pipeline so it gets the per-domain human-verification panel too. */
 /* This page's own frontend build, from /api/version. Sent back with every
    progress poll so the backend can tell whether THIS tab can render the
    confirmation panel at all: a tab left open across a code change keeps the
@@ -330,7 +722,10 @@ function showStaleBanner() {
   document.body.appendChild(b);
 }
 
-async function startCdpBatch(ids) {
+/* 批次结束时返回 {downloaded: [pid…], rejected, eligible, cancelled, started} ——
+   页面的「获取链路」编排靠它知道哪些文献拿到了、用户有没有点「结束整批」。
+   直接点「CDP批量下载」时没有人读这个返回值,行为与以前完全一样。 */
+async function startCdpBatch(ids, opts = {}) {
   let resp;
   const ui = await ensureUiBuild();      // never post "unknown" by accident
   try {
@@ -340,45 +735,68 @@ async function startCdpBatch(ids) {
     // 旧页面会被后端直接拒绝(它显示不出任务面板),这里的提示就是要读的东西
     toast("CDP 批量启动失败: " + e.message, true);
     if (String(e.message || "").includes("Ctrl+F5")) showStaleBanner();
-    return;
+    return { downloaded: [], rejected: [], eligible: [], cancelled: false,
+             started: false };
   }
-  if (resp.rejected?.length) {
+  if (resp.rejected?.length && !opts.orchestrated) {
+    // 被编排时不必报:最后的汇总会把「没有尝试的」连同原因一并列出
     toast(`${resp.rejected.length} 篇不符合条件(非文献类/已有PDF/无DOI),已跳过`);
   }
-  if (!resp.eligible.length) { toast("没有符合条件的文献"); return; }
+  if (!resp.eligible.length) {
+    if (!opts.orchestrated) toast("没有符合条件的文献");
+    return { downloaded: [], rejected: resp.rejected || [], eligible: [],
+             cancelled: false, started: false };
+  }
   showTaskPanel(resp.batch_id, resp.eligible.length);
-  const timer = setInterval(async () => {
-    let p;
-    const q = UI_BUILD ? `?ui=${encodeURIComponent(UI_BUILD)}` : "";
-    try { p = await api(`/api/cdp/batch/${resp.batch_id}/progress${q}`); }
-    catch (e) { return; }
-    if (p.ui_stale) showStaleBanner();
-    updateTaskPanel(p);
-    if (p.state === "done" || p.state === "error") {
-      clearInterval(timer);
-      const rs = p.results || [];
-      const ok = rs.filter(r => r.status === "downloaded").length;
-      const skipped = (p.skipped || []).length;
-      const hosts = Object.keys(p.unsupported_seen || {});
-      if (p.state === "done") {
-        hideTaskPanel();
-        let msg = `CDP 批量完成: 下载 ${ok} 篇 / 共 ${p.total} 篇`;
-        if (skipped) {
-          msg += `;跳过 ${skipped} 篇(已归入「不可获取-无权限/需付费」)`;
+  return new Promise((resolve) => {
+    const timer = setInterval(async () => {
+      let p;
+      const q = UI_BUILD ? `?ui=${encodeURIComponent(UI_BUILD)}` : "";
+      try { p = await api(`/api/cdp/batch/${resp.batch_id}/progress${q}`); }
+      catch (e) { return; }
+      if (p.ui_stale) showStaleBanner();
+      updateTaskPanel(p);
+      if (p.state === "done" || p.state === "error") {
+        clearInterval(timer);
+        // 篇数从 items 数:progress 里的 results 只带最后 20 条(后端截断),
+        // 以前超过 20 篇的批次完成提示会把下载数报少
+        const items = Object.values(p.items || {});
+        const ok = items.filter((st) => st === "downloaded").length;
+        const skipped = (p.skipped || []).length;
+        const hosts = Object.keys(p.unsupported_seen || {});
+        if (p.state === "done") {
+          hideTaskPanel();
+          let msg = `CDP 批量完成: 下载 ${ok} 篇 / 共 ${p.total} 篇`;
+          if (skipped) {
+            msg += `;跳过 ${skipped} 篇(已归入「不可获取-无权限/需付费」)`;
+          }
+          if (hosts.length) {
+            msg += `;未收录出版商 ${hosts.length} 家: ${hosts.join(", ")}` +
+                   `(含 DOI 示例的完整清单已写入 data/unsupported_publishers.md,` +
+                   `可让 AI 按清单逐个开发下载器)`;
+          }
+          // 被别的链路编排时总汇由编排方给;这里只报 CDP 自己值得注意的事
+          if (!opts.orchestrated || skipped || hosts.length) {
+            toast(msg, hosts.length > 0 || skipped > 0);
+          }
+        } else {
+          // 出错时面板【不关】:里面的说明(例如"页面过期请 Ctrl+F5")就是要读的东西
+          markTaskPanelError(p);
         }
-        if (hosts.length) {
-          msg += `;未收录出版商 ${hosts.length} 家: ${hosts.join(", ")}` +
-                 `(含 DOI 示例的完整清单已写入 data/unsupported_publishers.md,` +
-                 `可让 AI 按清单逐个开发下载器)`;
-        }
-        toast(msg, hosts.length > 0 || skipped > 0);
-      } else {
-        // 出错时面板【不关】:里面的说明(例如"页面过期请 Ctrl+F5")就是要读的东西
-        markTaskPanelError(p);
+        loadStats(); loadPapers(); loadGroups();
+        resolve({
+          // 用 items 而不是 results:results 只带最后 20 条
+          downloaded: Object.entries(p.items || {})
+            .filter(([, st]) => st === "downloaded").map(([pid]) => +pid),
+          rejected: resp.rejected || [],
+          eligible: resp.eligible || [],
+          // 用户点了「结束整批」,或批次出错:编排方据此停下,不再回退到别的链路
+          cancelled: !!p.cancelled || p.state === "error",
+          started: true,
+        });
       }
-      loadStats(); loadPapers(); loadGroups();
-    }
-  }, 2000);
+    }, 2000);
+  });
 }
 
 $("#bk-cdp")?.addEventListener("click", async () => {
@@ -677,6 +1095,7 @@ function showProgressModal(title, total) {
       <div class="modal-box" style="max-width:500px">
         <div class="modal-head"><b id="prog-title"></b>
           <span style="flex:1"></span>
+          <button id="prog-stop" class="btn" style="padding:2px 8px;margin-right:4px;display:none" title="停止本批:正在处理的一篇做完,其余不再获取">停止</button>
           <button id="prog-min" class="btn" style="padding:2px 8px;margin-right:4px" title="最小化(收起列表)">—</button>
           <button id="prog-close" class="btn" style="padding:2px 10px" title="关闭弹窗(后台任务继续,完成后提示)">×</button>
         </div>
@@ -705,6 +1124,15 @@ function showProgressModal(title, total) {
   m.hidden = false;
 }
 
+/* 进度弹窗里的「停止」:只有能停的批次(获取链路的批次)才显示——onStop 为空即隐藏。
+   批量转MD 等老流程不调用它,弹窗和以前一模一样。 */
+function setProgressStop(onStop) {
+  const b = document.getElementById("prog-stop");
+  if (!b) return;
+  b.style.display = onStop ? "" : "none";
+  b.onclick = onStop || null;
+}
+
 /* CDP batch item status -> user-facing hint (unsupported needs a DEV action,
    not a retry: add a publisher strategy file - see cdp_publishers/). */
 const CDP_STATUS_HINT = {
@@ -720,9 +1148,16 @@ const CDP_STATUS_HINT = {
   Human_verify: "⏳ 等待你在弹窗里确认",
   human_verify: "⏳ 等待你在弹窗里确认(超时会只跳过本篇)",
   skipped_by_user: "⏭ 已跳过(人工/已记录判定) — 已归入「不可获取-无权限/需付费」",
+  /* 纯 HTTP 获取链路(lithub/acquire/)的状态。冒号后面的具体原因由
+     updateProgressModal 追加显示,所以这里只写"该怎么办"。 */
+  no_oa_version: "没拿到开放获取版本 — 勾了「失败后换下一条」会自动用其余链路再试,否则可换「浏览器下载 (CDP)」用机构权限再试",
+  not_configured: "⚙️ 这条链路没配置好 — 按后面的提示补齐再试",
+  incomplete_pdf: "⚠️ 下载到的 PDF 不完整(传输被中断),已丢弃未入库 — 重试这一篇",
+  fetching: "正在获取…",       // 图标由 updateProgressModal 加,这里不再带
+  already_available: "✓ 已有 PDF,无需获取",
 };
 
-function updateProgressModal(done, total, items, current = null) {
+function updateProgressModal(done, total, items, current = null, sources = null) {
   const m = document.getElementById("progress-modal");
   if (!m) return;
   m.querySelector("#prog-count").textContent =
@@ -733,18 +1168,29 @@ function updateProgressModal(done, total, items, current = null) {
   const box = m.querySelector("#prog-items");
   if (items && Object.keys(items).length) {
     box.innerHTML = Object.entries(items).map(([pid, st]) => {
+      st = String(st);
       const base = st.split(":")[0];
       const hint = CDP_STATUS_HINT[base];
+      // 冒号后面是具体原因(「Sci-Hub 已关闭」之类的),有提示语时也一并显示
+      const detail = hint && base !== "error" && st.includes(":")
+        ? st.slice(st.indexOf(":") + 1).trim() : "";
+      const src = (sources || {})[pid];
       const icon = st === "converted" || st === "done" || st === "downloaded" ? "✅" :
                    base === "error" ? "❌" :
                    base === "skipped_by_user" || base === "unsupported_publisher" ||
                    base === "publisher_blocked" || base === "cancelled" ? "⏭" :
-                   base === "no_pdf_link" || base === "no_access" ? "⚠️" :
+                   base === "no_pdf_link" || base === "no_access" ||
+                   base === "incomplete_pdf" || base === "no_oa_version" ? "⚠️" :
                    base === "delivery_rejected" ? "🚫" :
                    base === "wrong_document" ? "🚫" :
                    base === "site_unreachable" ? "🌐" :
-                   base === "converting" || base === "opening" ? "⏳" : "⏸";
-      return `<div>${icon} #${pid} ${esc(hint || st)}</div>`;
+                   base === "not_configured" ? "⚙️" :
+                   base === "converting" || base === "opening" ||
+                   base === "fetching" ? "⏳" : "⏸";
+      const text = st === "downloaded" && src
+        ? `已获取 · ${VIA_LABEL[src] || src}` : (hint || st);
+      return `<div>${icon} #${pid} ${esc(text)}` +
+             `${detail ? `<span style="color:#888"> — ${esc(detail)}</span>` : ""}</div>`;
     }).join("");
   }
 }
@@ -954,7 +1400,7 @@ async function selectPaper(id) {
       <button id="b-cite-bib">引用 BibTeX</button>
       <button id="b-cite-gbt">引用 GB/T 7714</button>
       <button id="b-convert">转MD (MinerU)</button>
-      <button id="b-download">下载PDF (CDP)</button>
+      <button id="b-download" title="按顶栏「获取链路」的选择来取(默认多源下载优先,拿不到再转 CDP 浏览器)">获取PDF</button>
       <button id="b-delrow" title="仅删数据库记录,不动磁盘文件">移出库</button>
     </div>
     <div class="meta-grid">${inputs}</div>
@@ -1007,10 +1453,8 @@ async function selectPaper(id) {
     if (e.key === "Enter") $("#b-ai-ask").click();
   });
   $("#b-convert").addEventListener("click", () => convert(id));
-  $("#b-download").addEventListener("click", async () => {
-    if (!confirm("通过 CDP 下载这篇的 PDF?\n\n打开可见 Chrome 窗口访问出版商页面;首次进入其域名会弹窗,请完成人机验证(如有)后确认。")) return;
-    startCdpBatch([id]);
-  });
+  // 单篇也走顶栏选中的获取链路(与「批量获取全文」同一个入口,同一套顺序)
+  $("#b-download").addEventListener("click", () => acquireWithChains([id]));
   $("#b-delrow").addEventListener("click", async () => {
     if (!confirm("只删除数据库记录,磁盘文件保持原样。继续?")) return;
     await api(`/api/papers/${id}`, { method: "DELETE" });
@@ -1808,6 +2252,320 @@ async function loadReviewQueue() {
   }
 }
 
+/* ------------------------------ 设置窗口 ------------------------------ */
+/* 项目里全部开关(在 lithub/settings.py 与各链路的 SWITCHES 里登记)都在这一个窗口里,
+   启用还是禁用由用户决定——程序不替用户决定。改动先留在窗口里:
+     「应用」= 写入并立即生效,窗口留着;「保存」= 写入并关闭;「取消」/ ✕ = 放弃修改;
+     每一项旁边的「恢复默认」只是改窗口里的值,同样要点应用 / 保存才生效。
+   服务端把它写进 config/config.local.json(先留一份备份),不用重启服务。 */
+
+const Settings = { data: null, byKey: {}, orig: {}, draft: {}, group: null,
+                   busy: false, errors: {} };
+
+function stSame(a, b) {
+  if (a === b) return true;
+  if (a == null || b == null) return false;
+  if (typeof a === "number" || typeof b === "number") return String(a) === String(b);
+  if (typeof a === "object" || typeof b === "object") {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+  return false;
+}
+
+function stVal(key) { return key in Settings.draft ? Settings.draft[key] : Settings.orig[key]; }
+
+function stChanged() {
+  return Object.keys(Settings.orig).filter((k) => !stSame(stVal(k), Settings.orig[k]));
+}
+
+function stCanReset(s, v) {
+  return s.kind === "secret" ? (!!s.set && v !== null) : !stSame(v, s.default);
+}
+
+async function openSettings(group) {
+  /* group:分组名,或分组名的前缀(链路栏的「下载选项」传 "多源下载") */
+  let data;
+  try { data = await api("/api/settings"); }
+  catch (e) { toast(friendlyApiError(e, "读取设置"), true); return; }
+  Settings.data = data; Settings.byKey = {}; Settings.orig = {}; Settings.draft = {};
+  Settings.errors = {}; Settings.busy = false;
+  for (const g of data.groups || []) {
+    for (const s of g.switches || []) {
+      Settings.byKey[s.key] = s;
+      Settings.orig[s.key] = s.kind === "secret" ? "" : s.value;
+    }
+  }
+  const names = (data.groups || []).map((g) => g.name);
+  Settings.group = (names.includes(group) && group) || names.find((n) => n.startsWith(group || "\u0000")) ||
+                   names[0] || null;
+  stRender();
+  $("#settings-modal").hidden = false;
+}
+
+function stAdopt(data) {
+  Settings.data = data; Settings.byKey = {}; Settings.orig = {}; Settings.draft = {};
+  for (const g of data.groups || []) {
+    for (const s of g.switches || []) {
+      Settings.byKey[s.key] = s;
+      Settings.orig[s.key] = s.kind === "secret" ? "" : s.value;
+    }
+  }
+}
+
+function stControl(s, v) {
+  const k = `data-k="${esc(s.key)}"`;
+  if (s.kind === "bool") {
+    return `<label class="st-toggle" title="点一下切换开 / 关"><input type="checkbox" ${k}${v ? " checked" : ""}>` +
+           `<span class="knob"></span></label><span class="st-state">${v ? "开" : "关"}</span>`;
+  }
+  if (s.kind === "choice") {
+    return `<select class="st-input" ${k}>${(s.choices || []).map((c) =>
+      `<option value="${esc(c.value)}"${String(c.value) === String(v) ? " selected" : ""}>${esc(c.label)}</option>`).join("")}</select>`;
+  }
+  if (s.kind === "int" || s.kind === "float") {
+    return `<input class="st-input st-num" type="number" ${k} value="${esc(v)}"` +
+           `${s.min != null ? ` min="${s.min}"` : ""}${s.max != null ? ` max="${s.max}"` : ""}` +
+           `${s.step != null ? ` step="${s.step}"` : ""}>`;
+  }
+  if (s.kind === "str") {
+    return `<input class="st-input" type="text" ${k} value="${esc(v)}" ` +
+           `placeholder="${esc(s.placeholder || "")}" spellcheck="false">`;
+  }
+  if (s.kind === "secret") {
+    return `<input class="st-input" type="text" ${k} value="${esc(v || "")}" ` +
+           `placeholder="${esc(s.set ? "已保存,输入新值即可覆盖" : "在这里输入")}" ` +
+           `autocomplete="off" spellcheck="false">`;
+  }
+  if (s.kind === "list") {
+    return `<textarea class="st-input st-area" ${k} rows="4" ` +
+           `placeholder="${esc(s.placeholder || "每行一项")}" spellcheck="false">${esc((v || []).join("\n"))}</textarea>`;
+  }
+  if (s.kind === "json") {
+    return `<textarea class="st-input st-area st-code" ${k} rows="4" ` +
+           `placeholder="${esc(s.placeholder || "")}" spellcheck="false">${esc(v == null ? "" : JSON.stringify(v, null, 2))}</textarea>`;
+  }
+  return `<input class="st-input" type="text" ${k} value="${esc(v)}">`;
+}
+
+/* 「默认 …」标签:按 default 现算,不靠手写(多选一显示选项名,列表 / 对象给简短概括) */
+function stDefaultText(s) {
+  const d = s.default;
+  if (s.kind === "bool") return d ? "开" : "关";
+  if (s.kind === "choice") {
+    const c = (s.choices || []).find((x) => String(x.value) === String(d));
+    return c ? c.label : String(d);
+  }
+  const isObj = d !== null && typeof d === "object";
+  if (d == null || d === "" || (isObj && !Object.keys(d).length)) {
+    return s.kind === "list" || s.kind === "json" ? "空" : "不设置";
+  }
+  if (s.kind === "list") return `${d.length} 项`;
+  const t = s.kind === "json" ? JSON.stringify(d) : String(d);
+  return t.length > 60 ? t.slice(0, 60) + "…" : t;
+}
+
+function stSecretState(s, v) {
+  if (v === null) return "应用后将清除已保存的密钥(文件改名留底,不直接删)";
+  if (v) return "应用后将保存为新值";
+  return s.set ? `已保存:${s.masked}` : "尚未保存";
+}
+
+function stRow(s, err) {
+  const v = stVal(s.key);
+  const area = s.kind === "list" || s.kind === "json";   // 多行文本:整行宽,放在说明下面
+  const secret = s.kind === "secret";
+  const tags = [
+    secret ? "" :
+      `<span class="st-tag st-default" title="默认值(「恢复默认」回到这里)。完整内容:${esc(JSON.stringify(s.default))}">` +
+      `默认 <b>${esc(stDefaultText(s))}</b></span>`,
+    (!s.built_in && s.chain) ? `<span class="st-tag" title="声明这个开关的链路">${esc(s.chain)}</span>` : "",
+    s.origin ? `<span class="st-tag st-origin" title="这个默认值的来历:保持原有行为,还是新加的、默认关">${esc(s.origin)}</span>` : "",
+    s.explicit ? `<span class="st-tag st-explicit" title="${secret ? "密钥文件里已有内容" : "config/config.local.json 里写着一个与默认不同的值"}">${secret ? "已配置" : "已修改"}</span>` : "",
+    s.restart ? `<span class="st-tag st-restart" title="改了要重启服务才生效">需重启</span>` : "",
+    `<span class="st-tag st-pending"${stSame(v, Settings.orig[s.key]) ? " hidden" : ""} title="在窗口里改了,还没应用(点「应用」或「保存」才生效)">未应用</span>`,
+  ].join("");
+  const resetTip = secret ? "清除已保存的密钥(点应用 / 保存后才生效)" : "回到默认值(点应用 / 保存后才生效)";
+  return `<div class="st-row" data-key="${esc(s.key)}">
+    <div class="st-main">
+      <div class="st-text">
+        <div class="st-label">${esc(s.label)}</div>
+        <div class="st-tags">${tags}</div>
+        <div class="st-hint">${esc(s.hint || "")}</div>
+        ${secret ? `<div class="st-secret-state${s.set ? " is-set" : ""}">${esc(stSecretState(s, v))}</div>` : ""}
+        <div class="st-err"${err ? "" : " hidden"}>${err ? esc(err) : ""}</div>
+      </div>
+      <div class="st-ctl">${area ? "" : stControl(s, v)}
+        <button class="st-reset" title="${resetTip}"${stCanReset(s, v) ? "" : " hidden"}>恢复默认</button>
+      </div>
+    </div>${area ? stControl(s, v) : ""}</div>`;
+}
+
+/* 左侧分组栏与右侧内容分开画:点分组只切高亮、重绘右侧(连续点击不会落空) */
+function stRenderNav() {
+  const data = Settings.data || { groups: [] };
+  const changed = new Set(stChanged());
+  $("#st-nav").innerHTML = (data.groups || []).map((g) => {
+    const n = g.switches.filter((s) => changed.has(s.key)).length;
+    return `<div class="st-nav-item${g.name === Settings.group ? " active" : ""}" data-g="${esc(g.name)}">` +
+           `${esc(g.name)}${n ? `<b class="st-dirty-n">${n}</b>` : ""}</div>`;
+  }).join("");
+}
+
+function stRenderContent() {
+  const data = Settings.data || { groups: [] };
+  const g = (data.groups || []).find((x) => x.name === Settings.group) || { name: "", switches: [] };
+  $("#st-content").innerHTML =
+    (data.errors || []).map((e) =>
+      `<div class="st-load-err">有开关没加载出来(其余不受影响):${esc(e.file)} — ${esc(e.error)}</div>`).join("") +
+    `<h3 class="st-group">${esc(g.name || "设置")}</h3>` +
+    g.switches.map((s) => stRow(s, (Settings.errors || {})[s.key])).join("");
+}
+
+function stRender() {
+  stRenderNav();
+  stRenderContent();
+  stRefreshFoot();
+}
+
+function stRefreshFoot() {
+  const dirty = stChanged().length > 0;
+  $("#st-dirty").hidden = !dirty;
+  $("#st-apply").disabled = !dirty || Settings.busy;
+  $("#st-save").disabled = !dirty || Settings.busy;
+}
+
+/* 输入时不整体重绘(会打断输入):只刷新这一行、左侧分组上的计数与底部按钮 */
+function stRefresh(key) {
+  const row = document.querySelector(`#st-content .st-row[data-key="${key}"]`);
+  if (row) {
+    const s = Settings.byKey[key], v = stVal(key);
+    const pending = !stSame(v, Settings.orig[key]);
+    const st = row.querySelector(".st-state");
+    if (st && s.kind === "bool") st.textContent = v ? "开" : "关";
+    const ss = row.querySelector(".st-secret-state");
+    if (ss) { ss.textContent = stSecretState(s, v); ss.classList.toggle("is-set", !!s.set); }
+    const p = row.querySelector(".st-pending");
+    if (p) p.hidden = !pending;
+    row.querySelector(".st-reset").hidden = !stCanReset(s, v);
+    const err = row.querySelector(".st-err");
+    if (err) { err.hidden = true; }
+    row.classList.toggle("st-edited", pending);
+  }
+  const changed = new Set(stChanged());
+  document.querySelectorAll("#st-nav .st-nav-item").forEach((el) => {
+    const g = (Settings.data.groups || []).find((x) => x.name === el.dataset.g);
+    const n = (g ? g.switches : []).filter((s) => changed.has(s.key)).length;
+    const b = el.querySelector(".st-dirty-n");
+    if (n) { if (b) b.textContent = n; else el.insertAdjacentHTML("beforeend", `<b class="st-dirty-n">${n}</b>`); }
+    else if (b) b.remove();
+  });
+  stRefreshFoot();
+}
+
+function stRead(el) {
+  const s = Settings.byKey[el.dataset.k];
+  if (s.kind === "bool") return el.checked;
+  if (s.kind === "int" || s.kind === "float") {
+    const n = el.valueAsNumber;
+    return el.value.trim() === "" ? "" : (Number.isNaN(n) ? el.value : n);
+  }
+  if (s.kind === "list") return el.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+  if (s.kind === "json") {           // 不合法的 JSON 原样交给服务端,由它报出具体原因
+    const t = el.value.trim();
+    if (!t) return null;
+    try { return JSON.parse(t); } catch { return el.value; }
+  }
+  return el.value;                   // str / secret / choice
+}
+
+$("#st-content")?.addEventListener("input", (e) => {
+  const el = e.target.closest("[data-k]");
+  if (!el || !Settings.byKey[el.dataset.k]) return;
+  Settings.draft[el.dataset.k] = stRead(el);
+  stRefresh(el.dataset.k);
+});
+
+$("#st-content")?.addEventListener("click", (e) => {
+  const btn = e.target.closest(".st-reset");
+  if (!btn) return;
+  const row = btn.closest(".st-row"), key = row.dataset.key, s = Settings.byKey[key];
+  Settings.draft[key] = s.kind === "secret" ? null : s.default;
+  delete Settings.errors[key];
+  row.outerHTML = stRow(s, "");
+  stRefresh(key);
+});
+
+$("#st-nav")?.addEventListener("click", (e) => {
+  const el = e.target.closest(".st-nav-item");
+  if (!el || el.dataset.g === Settings.group) return;
+  Settings.group = el.dataset.g;
+  document.querySelectorAll("#st-nav .st-nav-item").forEach((x) => x.classList.toggle("active", x === el));
+  stRenderContent();                 // 左侧不重绘:高亮原地切换
+});
+
+function stClose(force) {
+  if (!force && stChanged().length && !confirm("有还没应用的修改,确定放弃吗?")) return;
+  $("#settings-modal").hidden = true;
+}
+
+async function stApply(closeAfter) {
+  const keys = stChanged();
+  if (!keys.length) { if (closeAfter) stClose(true); return; }
+  const values = {};
+  for (const k of keys) values[k] = stVal(k);
+  Settings.busy = true;
+  stRefreshFoot();
+  let r;
+  try {
+    r = await api("/api/settings", { method: "POST", body: JSON.stringify({ values }) });
+  } catch (e) {
+    Settings.busy = false;
+    toast(friendlyApiError(e, "保存设置"), true);
+    stRefreshFoot();
+    return;
+  }
+  Settings.busy = false;
+  // rejected = {键: 原因}:没通过检查的项(此时一项都没有写入);errors 是加载错误,另算
+  const errs = r.rejected || {}, bad = Object.keys(errs);
+  // 服务端回的是最新全貌:以它为准重设基线。没保存成功时(一项都没写入),用户正在
+  // 编辑的值全部留着——不能因为一项填错就把其余改过的也弹回去
+  const keep = { ...Settings.draft };
+  stAdopt(r);
+  if (bad.length) Settings.draft = keep;
+  Settings.errors = errs;
+  if (bad.length) {
+    toast(`有 ${bad.length} 项没有通过检查,这一次一项都没有写入(原因标在对应项下面)`, true);
+    stRender();
+    return;
+  }
+  toast(closeAfter ? "设置已保存并生效" : `已应用 ${keys.length} 项,立即生效`);
+  document.dispatchEvent(new CustomEvent("lh:settings"));
+  loadChains({ keep: true });        // 链路栏的提示(如「Sci-Hub 已关闭」)跟着更新
+  if (closeAfter) stClose(true); else stRender();
+}
+
+$("#btn-settings")?.addEventListener("click", () => openSettings());
+$("#st-apply")?.addEventListener("click", () => stApply(false));
+$("#st-save")?.addEventListener("click", () => stApply(true));
+$("#st-cancel")?.addEventListener("click", () => stClose(false));
+$("#st-close")?.addEventListener("click", () => stClose(false));
+/* 点在窗口外面 = 取消(同样会提醒未应用的修改) */
+$("#settings-modal")?.addEventListener("mousedown", (e) => {
+  if (e.target === e.currentTarget) stClose(false);
+});
+/* Esc = 取消。设置窗口是页面里层级最高的一般窗口(45);只有人机验证面板(60)
+   压在它上面时不抢——那种时候该由面板自己处理按键 */
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const box = $("#settings-modal");
+  if (!box || box.hidden || e.isComposing) return;
+  if (document.querySelector("#cdp-verify-modal:not([hidden])")) return;
+  e.preventDefault();
+  stClose(false);
+});
+/* 链路栏的「下载选项」:同一个设置窗口,直接落在下载分组 */
+$("#chain-options")?.addEventListener("click", () => openSettings("多源下载"));
+
 /* -------------------------------- boot --------------------------------- */
 
 (async function boot() {
@@ -1815,4 +2573,5 @@ async function loadReviewQueue() {
   await loadPapers();
   await loadJobs();
   await loadGroups();
+  await loadChains();     // 获取链路下拉框(失败不影响其余功能,按钮退回原行为)
 })();

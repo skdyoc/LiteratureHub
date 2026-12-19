@@ -9,6 +9,7 @@ Design rules (phase 01):
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
 import sqlite3
@@ -17,6 +18,16 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+
+def _locked(fn):
+    """Serialize one Database method on the shared connection (RLock, reentrant)."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
 
 SCHEMA_VERSION = 1
 
@@ -325,6 +336,7 @@ class Database:
                 self._conn.rollback()
                 raise
 
+    @_locked
     def close(self) -> None:
         self._conn.close()
 
@@ -503,6 +515,7 @@ class Database:
             )
             return True
 
+    @_locked
     def get_file(self, paper_id: int, kind: str) -> sqlite3.Row | None:
         return self._conn.execute(
             "SELECT * FROM files WHERE paper_id=? AND kind=? ORDER BY id LIMIT 1",
@@ -536,6 +549,7 @@ class Database:
             c.execute("INSERT INTO papers_fts3(papers_id, body) VALUES(?,?)",
                       (paper_id, body))
 
+    @_locked
     def search_substring(self, query: str) -> list[int]:
         """Trigram substring search (Chinese 子串 included). Requires >=3
         characters; shorter queries honestly return no hits."""
@@ -552,6 +566,7 @@ class Database:
             return []
         return [int(r["papers_id"]) for r in rows]
 
+    @_locked
     def search(self, query: str) -> list[int]:
         if not query.strip():
             return []
@@ -570,6 +585,7 @@ class Database:
 
     # ---------------- queries ----------------
 
+    @_locked
     def paper_row(self, paper_id: int) -> dict[str, Any] | None:
         row = self._conn.execute("SELECT * FROM papers WHERE id=?", (paper_id,)).fetchone()
         return dict(row) if row else None
@@ -632,6 +648,7 @@ class Database:
             out.append(d)
         return out
 
+    @_locked
     def provenance(self, paper_id: int) -> list[dict[str, Any]]:
         return [dict(r) for r in self._conn.execute(
             "SELECT field, value, source, confidence, updated_at FROM metadata_provenance "
@@ -654,6 +671,7 @@ class Database:
                 c.execute("DELETE FROM paper_tags WHERE paper_id=? AND tag_id=?",
                           (paper_id, tid["id"]))
 
+    @_locked
     def duplicate_report(self) -> dict[str, Any]:
         dup_files = [dict(r) for r in self._conn.execute(
             "SELECT sha256, COUNT(*) AS n, GROUP_CONCAT(DISTINCT folder) AS folders "
@@ -665,6 +683,7 @@ class Database:
             "GROUP BY doi_normalized HAVING n>1")]
         return {"duplicate_files": dup_files, "duplicate_dois": dup_dois}
 
+    @_locked
     def stats(self) -> dict[str, Any]:
         one = lambda q: self._conn.execute(q).fetchone()[0]  # noqa: E731
         years = [dict(r) for r in self._conn.execute(
@@ -728,6 +747,7 @@ class Database:
             cur = c.execute("DELETE FROM groups WHERE id=?", (group_id,))
             return cur.rowcount > 0
 
+    @_locked
     def group_row(self, group_id: int) -> dict | None:
         r = self._conn.execute("SELECT * FROM groups WHERE id=?",
                                (group_id,)).fetchone()
@@ -756,6 +776,7 @@ class Database:
             return [r["id"] for r in rows if r.get("kind") == val]
         return []
 
+    @_locked
     def list_groups(self) -> list[dict]:
         out = []
         for r in self._conn.execute("SELECT * FROM groups ORDER BY kind, name"):
@@ -777,6 +798,7 @@ class Database:
     #: why a paper is marked as not obtainable (the human picks; never guessed)
     SKIP_KINDS = ("needs_payment", "needs_login", "no_access", "other")
 
+    @_locked
     def group_by_name(self, name: str) -> dict | None:
         """Manual group by exact name (None when absent)."""
         r = self._conn.execute("SELECT * FROM groups WHERE name=?",
@@ -789,16 +811,19 @@ class Database:
             return int(g["id"])
         return self.create_group(name) if create else None
 
+    @_locked
     def paper_skip(self, paper_id: int) -> dict | None:
         r = self._conn.execute("SELECT * FROM paper_skips WHERE paper_id=?",
                                (paper_id,)).fetchone()
         return dict(r) if r else None
 
+    @_locked
     def paper_skips(self) -> list[dict]:
         return [dict(r) for r in self._conn.execute(
             "SELECT s.*, p.title FROM paper_skips s "
             "LEFT JOIN papers p ON p.id = s.paper_id ORDER BY s.paper_id")]
 
+    @_locked
     def skipped_paper_ids(self) -> set[int]:
         return {int(r[0]) for r in self._conn.execute(
             "SELECT paper_id FROM paper_skips")}
@@ -828,6 +853,7 @@ class Database:
                             (paper_id,))
             return cur.rowcount > 0
 
+    @_locked
     def group_paper_ids(self, group_id: int) -> list[int]:
         g = self.group_row(group_id)
         if not g:
@@ -862,6 +888,7 @@ class Database:
                 n += cur.rowcount
         return n
 
+    @_locked
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
         return [dict(r) for r in self._conn.execute(
             "SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,))]
@@ -871,6 +898,7 @@ class Database:
             c.execute("INSERT INTO api_usage(service, paper_id, purpose, called_at) "
                       "VALUES(?,?,?,?)", (service, paper_id, purpose, now()))
 
+    @_locked
     def api_usage_stats(self) -> dict[str, int]:
         return {r["service"]: r["n"] for r in self._conn.execute(
             "SELECT service, COUNT(*) AS n FROM api_usage GROUP BY service")}
@@ -898,6 +926,7 @@ class Database:
                       "created_at) VALUES(?,?,?,?,?)",
                       (paper_id, kind, content, model, now()))
 
+    @_locked
     def get_ai_output(self, paper_id: int, kind: str) -> dict | None:
         r = self._conn.execute(
             "SELECT content, model, created_at FROM ai_outputs "
@@ -958,6 +987,7 @@ class Database:
         out.sort(key=lambda x: (-x["score"], x["title"]))
         return out[:top]
 
+    @_locked
     def ai_stats(self) -> dict:
         one = lambda q: self._conn.execute(q).fetchone()[0]  # noqa: E731
         by_kind = [dict(r) for r in self._conn.execute(
@@ -1019,6 +1049,7 @@ class Database:
         out.sort(key=lambda x: (-x["score"], x["a"]["folder"]))
         return out
 
+    @_locked
     def duplicate_file_groups(self) -> list[dict]:
         """Same-sha256 file groups with per-file paper/folder context."""
         groups: dict[str, list[dict]] = {}
@@ -1041,11 +1072,13 @@ class Database:
                             (1 if managed else 0, file_id))
             return cur.rowcount > 0
 
+    @_locked
     def file_sha_exists(self, sha: str, kind: str = "pdf") -> bool:
         return bool(self._conn.execute(
             "SELECT 1 FROM files WHERE sha256=? AND kind=? LIMIT 1",
             (sha, kind)).fetchone())
 
+    @_locked
     def unique_folder_key(self, base: str, import_root: str) -> str:
         """Sanitize a folder key; append -2, -3... on collisions."""
         import re as _re
@@ -1275,6 +1308,7 @@ class Database:
         return {"restored_paper_id": new_id, "restored_folder": old["folder"],
                 "kept_paper_id": keep_id, "merge_log_id": merge_log_id}
 
+    @_locked
     def list_merges(self, limit: int = 50) -> list[dict]:
         return [dict(r) for r in self._conn.execute(
             "SELECT id, keep_id, drop_id, kept_folder, dropped_folder, undone, "
@@ -1341,6 +1375,7 @@ class Database:
         self.create_job("dup_files_rollback", None, "done", f"restored={n}")
         return {"files_restored": n}
 
+    @_locked
     def version_conflicts(self) -> list[dict]:
         """Papers holding >1 pdf with DIFFERENT hashes (same work, different
         file versions) - with a suggested primary copy."""

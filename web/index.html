@@ -21,19 +21,29 @@
     <button id="btn-review" title="低置信度元数据人工确认(确认/修改/拒绝,manual 留痕)">审核队列</button>
     <button id="btn-dups" title="重复文献处理:疑似同文合并(保留一篇)、同哈希文件标记副本">重复处理</button>
     <button id="btn-kb" title="基于全库 Markdown 的知识库问答(FTS 检索+AI;未配置密钥时如实报错)">知识库问答</button>
+    <button id="btn-settings" title="设置:项目里所有的开关都在这里——下载来源、Sci-Hub、代理与 VPN、浏览器下载、AI、在线服务、导入。启用还是禁用由你决定;「应用」写入后立即生效,不用重启">⚙ 设置</button>
     <span id="stat-chip" class="chip" title="加载中">…</span>
   </div>
 
 <div id="bulkbar" hidden>
   <span id="bulk-count" class="chip">已选 0</span>
   <button id="bk-md" title="对所选中无 MD 的文献逐篇调用 MinerU(并发 1,进度提示)">批量转MD</button>
-  <button id="bk-acquire" title="批量获取全文:OA 优先(Unpaywall/OpenAlex 直下),失败转 CDP 浏览器;带进度条">批量获取全文</button>
+  <button id="bk-acquire" title="批量获取全文:按「获取链路」下拉框的选择来取(默认多源下载优先,失败再转 CDP 浏览器);带进度条">批量获取全文</button>
   <button id="bk-cdp" title="CDP 批量下载:仅限文献类(article/thesis/conference)且无 PDF;首次进入每个出版商域名会暂停等你完成人机验证">CDP批量下载</button>
   <button id="bk-remove" title="移除所选文献记录(可选同时删受管附件,原文件永不触碰)">批量移除</button>
   <label>分组:<select id="bk-group"></select></label>
   <button id="bk-group-add">加入</button>
   <button id="bk-group-del">移出</button>
   <button id="bk-clear">取消选择</button>
+</div>
+<div id="chainbar" hidden title="取 PDF 的方式叫「获取链路」,可以有多条。这里选中的先走;勾选「失败后换下一条」后,没拿到的文献自动交给其余链路。往 extensions/acquire/ 新放的链路文件点 ↻ 即可出现,不用重启服务。">
+  <span class="chain-label">获取链路</span>
+  <select id="chain-select" title="先走哪条链路"></select>
+  <button id="chain-refresh" class="btn" title="重新扫描获取链路:往 extensions/acquire/ 新放了(或改了)链路文件时点这里,不用重启服务">↻</button>
+  <button id="chain-options" class="btn" title="打开「设置」窗口的下载分组:用哪些来源、Sci-Hub 的重试与超时、代理与 VPN、镜像列表——都由你决定">⚙ 下载选项</button>
+  <label title="第一条链路没拿到的文献,自动交给其余链路(按下拉框里的顺序)"><input type="checkbox" id="chain-fallback"> 失败后换下一条</label>
+  <label title="勾选后,每次点「批量获取全文 / 获取PDF」都先弹窗让你选,而不是直接用左边的下拉框"><input type="checkbox" id="chain-ask"> 每次发起前先问我</label>
+  <span id="chain-note" class="chain-note"></span>
 </div>
 <button id="app-shutdown" title="停止后台服务:取消进行中的下载、关闭专用 Chrome、退出 uvicorn 并释放数据库锁。关闭页面前先点这里,就不会留下后台进程">⏻ 关闭后台服务</button>
 </header>
@@ -141,6 +151,30 @@
     </div>
     <div id="kb-note" class="es-note"></div>
     <div id="kb-answer" class="es-results mdcontent"></div>
+  </div>
+</div>
+
+<div id="settings-modal" class="modal" hidden>
+  <div class="modal-box settings-box">
+    <div class="modal-head">
+      <b>设置</b>
+      <span id="st-dirty" class="st-dirty" hidden>● 有未保存的修改</span>
+      <button id="st-close" title="关闭(没点应用 / 保存的修改不会生效)">✕</button>
+    </div>
+    <div class="settings-body">
+      <nav id="st-nav" class="settings-nav" title="按分组查看"></nav>
+      <div id="st-content" class="settings-content"></div>
+    </div>
+    <div class="modal-foot settings-foot">
+      <span class="st-tip"><b>应用</b>= 写入并立即生效,窗口留着 &nbsp;·&nbsp;
+        <b>保存</b>= 写入并关闭 &nbsp;·&nbsp; <b>取消</b>= 放弃修改<br>
+        写进 config/config.local.json(先自动留一份备份);端口、数据库路径、路径映射这类仍在配置文件里改</span>
+      <div class="st-btns">
+        <button id="st-cancel">取消</button>
+        <button id="st-apply" title="写入并立即生效,窗口不关,可以继续改">应用</button>
+        <button id="st-save" class="st-primary" title="写入并关闭窗口">保存</button>
+      </div>
+    </div>
   </div>
 </div>
 

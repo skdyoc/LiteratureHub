@@ -76,6 +76,10 @@ def _dead_weight(entry) -> bool:
 
 a.datas = [e for e in a.datas if not _dead_weight(e)]
 a.binaries = [e for e in a.binaries if not _dead_weight(e)]
+if not any("PySide6" in str(e[0]) for e in (a.binaries + a.datas)):
+    raise SystemExit("PySide6/Qt libraries were not collected - use packaging\build.bat "
+                     "(it puts packaging\build-site on PYTHONPATH)")
+
 
 pyz = PYZ(a.pure)
 

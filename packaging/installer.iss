@@ -3,7 +3,7 @@
 ; Normally built by packaging\build.bat, which passes the version and expects
 ; the app in ..\dist\LiteratureHub\ (made by LiteratureHub.spec). By hand:
 ;
-;     "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.0.0 packaging\installer.iss
+;     "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.1.0 packaging\installer.iss
 ;
 ; Per-user install, no administrator prompt, into
 ;     %LOCALAPPDATA%\Programs\LiteratureHub

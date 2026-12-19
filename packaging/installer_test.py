@@ -1,7 +1,7 @@
 """Round trip for the Windows installer: silent install into a scratch folder,
 check what it set up, use the installed app, uninstall, check what is left.
 
-    python packaging\\installer_test.py dist\\LiteratureHub-Setup-1.0.0.exe
+    python packaging\\installer_test.py dist\\LiteratureHub-Setup-1.1.0.exe
 
 This REALLY installs - for the current user only, so there is no administrator
 prompt - and uninstalls again. While it runs, "LiteratureHub" shows up in the
