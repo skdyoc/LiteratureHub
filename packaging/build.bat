@@ -8,11 +8,13 @@ rem Dependencies go into packaging\.venv-build, so your own Python is left alone
 rem The version number comes from packaging\VERSION.
 cd /d "%~dp0.."
 
+set "BASEPY=python"
+if exist "%~dp0..\.venv\Scripts\python.exe" set "BASEPY=%~dp0..\.venv\Scripts\python.exe"
 set "VENV=packaging\.venv-build"
 set "PY=%VENV%\Scripts\python.exe"
 if not exist "%PY%" (
   echo [1/4] creating the build environment %VENV% ...
-  python -m venv "%VENV%" || exit /b 1
+  "%BASEPY%" -m venv "%VENV%" || exit /b 1
 )
 echo [2/4] installing dependencies into %VENV% ...
 "%PY%" -m pip install --quiet --disable-pip-version-check -r requirements.txt pyinstaller || exit /b 1

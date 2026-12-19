@@ -105,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
                             "/NORESTART", f"/DIR={app}", f"/LOG={log}"],
                            timeout=600)
         check(r.returncode == 0, "installer exits with code 0", f"exit {r.returncode}")
-        check(exe.is_file() and (app / "_internal" / "python312.dll").is_file(),
+        check(exe.is_file() and any((app / "_internal").glob("python3*.dll")),
               "LiteratureHub.exe and its runtime are installed")
         check((app / "LICENSE").is_file(), "the MIT license file is installed")
         check(start_menu_entry() is not None and start_menu_entry().is_file(),

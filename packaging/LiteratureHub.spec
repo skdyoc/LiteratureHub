@@ -56,7 +56,7 @@ a = Analysis(
     ],
     # uvicorn picks its protocol/loop modules by name at start-up, which no
     # static analysis can see
-    hiddenimports=collect_submodules("uvicorn"),
+    hiddenimports=collect_submodules("uvicorn") + collect_submodules("lithub"),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
