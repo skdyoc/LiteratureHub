@@ -1009,7 +1009,7 @@ def test_the_settings_window_applies_and_keeps_drafts_on_failure(gui, client, an
     sw = win._settings_win
     assert isinstance(sw, SettingsWindow) and sw.isVisible()
     names = [g["name"] for g in sw.draft.groups]
-    assert names == ["多源下载 · 来源", "多源下载 · Sci-Hub", "多源下载 · 代理与 VPN", "浏览器下载 (CDP)",
+    assert names == ["多源下载 · 来源", "多源下载 · Sci-Hub", "多源下载 · 代理与 VPN", "批量获取全文", "浏览器下载 (CDP)",
                      "AI 助手", "AI 工具", "在线服务", "导入与启动", "界面"]      # every group of the settings registry
     assert sw.nav.count() == len(names) and sw.group == names[0]
     assert len(sw.rows) == len(sw.draft.groups[0]["switches"])

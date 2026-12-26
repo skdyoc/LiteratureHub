@@ -5,7 +5,7 @@
 
 - 不论哪条链路取回的文件,过不了闸就不入库(半截件、下错的论文、工作目录外的文件);
 - 链路没配置好就如实拒绝启动,不发一个注定失败的批次;
-- 被「记住」或已归档的文献不交给任何链路(与 CDP 批次同一套资格过滤);
+- CDP 的无权限分组和跳过记录不限制 HTTP 链路;
 - 多源链路的顺序是 Unpaywall → OpenAlex → Sci-Hub,每一步记一行账;
 - **启用 / 禁用一律由用户决定**:链路里没有写死的取舍,每个会影响行为的开关都登记在
   SWITCHES 里、出现在页面「设置」窗口里;默认值保持原模块 / 原有行为
@@ -352,7 +352,7 @@ def test_runner_ignores_a_file_outside_the_workdir(client, tmp_path):
     assert m.db.paper_row(pid)["pdf_status"] != "available"
 
 
-def test_runner_eligibility_matches_the_cdp_batch(client):
+def test_cdp_skip_memory_and_archive_do_not_block_http_sources(client):
     import lithub.main as m
     ok_pid = _paper(m, name="chain/ok")
     nodoi = _paper(m, name="chain/nodoi")
@@ -368,17 +368,21 @@ def test_runner_eligibility_matches_the_cdp_batch(client):
                              {"status": "error", "reason": "stop"}),
                      [ok_pid, nodoi, remembered, archived, 424242],
                      cfg=m.cfg, db=m.db, skip_group=m.SKIP_GROUP)
-    assert r["eligible"] == [ok_pid] and r["total"] == 1
+    assert r["eligible"] == [ok_pid, remembered, archived] and r["total"] == 3
     reasons = {x["paper_id"]: x["reason"] for x in r["rejected"]}
     assert reasons[nodoi] == "no doi"
-    assert "已记住" in reasons[remembered]
-    assert "不可获取" in reasons[archived]
+    assert set(reasons) == {nodoi, 424242}
     assert reasons[424242] == "not_found"
     _wait_done(client, r["batch_id"])
-    assert seen == [ok_pid]
+    assert seen == [ok_pid, remembered, archived]
+    assert remembered in m.db.skipped_paper_ids()
+    assert archived in m.db.group_paper_ids(gid)
+    _, rejected = m._cdp_eligible([remembered, archived])
+    cdp = {r["paper_id"]: r["reason"] for r in rejected}
+    assert "已记住" in cdp[remembered] and "不可获取" in cdp[archived]
     # the same batch answers through the shared progress endpoint
     body = client.get(f"/api/batch-progress/{r['batch_id']}").json()
-    assert body["chain"] == "test_static" and len(body["rejected"]) == 4
+    assert body["chain"] == "test_static" and len(body["rejected"]) == 2
 
 
 def test_runner_refuses_an_unconfigured_chain(client):

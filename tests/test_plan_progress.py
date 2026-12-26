@@ -51,3 +51,47 @@ def test_parent_livesync_one_running_one_rejected_and_one_queued(db, monkeypatch
     assert [i["attempts"] for i in tasks.list_items(db, parent)] == [1, 1, 1]
     assert all(i["finished_at"] for i in tasks.list_items(db, parent))
     assert len([e for e in tasks.list_events(db, parent) if e["event_type"] == "source_attempt"]) == 3
+
+def test_small_windows_reach_browser_before_the_next_group(db):
+    ids = [db.upsert_paper(f"fallback/{i}", import_root="test")[0] for i in range(5)]
+    manager = SimpleNamespace(boot_id="unit-worker", should_stop=lambda _: False)
+    def run(size):
+        parent = tasks.create_task(db, task_type="acquire_plan", params={"paper_ids": ids},
+            items=[dict(item_key=str(pid), item_type="paper", paper_id=pid) for pid in ids],
+            created_by="unit")[0]["id"]
+        calls = []
+        def launch(name, group, key):
+            calls.append((name, group, key))
+            return {"rejected": [{"paper_id": pid, "reason": "no doi"} for pid in group]}
+        acquisition._run(db, manager, parent, ["multisource", "cdp"], ids, launch, size)
+        assert len(set(c[2] for c in calls)) == len(calls)
+        assert all(i["attempts"] == 2 and i["status"] == "failed"
+                   for i in tasks.list_items(db, parent))
+        return [(name, group) for name, group, key in calls]
+    assert run(0) == [("multisource", ids), ("cdp", ids)]
+    assert run(2) == [(name, ids[i:i + 2]) for i in range(0, 5, 2)
+                      for name in ("multisource", "cdp")]
+
+
+def test_plan_window_skips_successful_papers_and_preserves_limit():
+    ids = list(range(118))
+    pending = list(ids)
+    chunks = acquisition._groups(["multisource", "cdp"], ids, pending, 3)
+    assert next(chunks) == (0, 0, [0, 1, 2])
+    pending.remove(1)
+    assert next(chunks) == (1, 0, [0, 2])
+    assert next(chunks) == (0, 3, [3, 4, 5])
+    assert [len(c[2]) for c in acquisition._groups(["multisource"], ids, ids, 3)] == [50, 50, 18]
+
+
+def test_acquire_batch_routes_118_to_plan(client, monkeypatch):
+    import lithub.main as main
+    seen = []
+    def plan(names, ids, convert, key, by):
+        seen.append((names, ids))
+        return {"task_id": 71}
+    monkeypatch.setattr(main, "_acquisition_plan", plan)
+    ids = list(range(1, 119))
+    r = client.post("/api/v1/acquire/batch", json={"chain": "multisource", "paper_ids": ids})
+    assert r.status_code == 200 and seen == [(["multisource"], ids)]
+    assert client.post("/api/v1/acquire/batch", json={"paper_ids": ids}).status_code == 422

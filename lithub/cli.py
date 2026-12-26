@@ -2366,6 +2366,8 @@ def _cmd_acquire(ns) -> int:
                        EXIT_USAGE)
     root = _root(ns)
     cfg = _read_cfg(ns, root)
+    if len(pids) > 500:
+        raise CliError("USAGE", "批量获取一次最多接受 500 篇", EXIT_USAGE)
     names = ns.chain or [cfg.get("acquire.default_chain") or "multisource"]
     chain_name = names[0]
     chain_params = {"chain": chain_name} if len(names) == 1 else {"chains": names}

@@ -44,6 +44,7 @@
     "default_chain": "multisource",
     "_comment_default_chain": "页面上「获取链路」下拉框的默认值:用户没选过时先走哪条。可选值见 GET /api/acquire/chains(内置:multisource 多源下载、multisource_module 多源下载(literature_downloader 原模块)、cdp 浏览器下载)",
     "fallback": true,
+    "fallback_window": 0,
     "_comment_fallback": "true=第一条链路没拿到的文献自动交给下一条链路;页面上可以随时改",
     "extensions_dir": "extensions/acquire",
     "_comment_extensions_dir": "热插拔链路目录(相对库根):往里面放一个 .py 文件就是一条新链路,不用重启、不用重新打包。里面的代码会被执行,只放自己写的或审过的文件"

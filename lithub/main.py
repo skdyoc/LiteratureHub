@@ -1734,7 +1734,7 @@ def reclassify_library() -> dict:
 # ------------- phase-6: metadata-driven acquisition closed loop ------------
 
 class AcquireBatchBody(BaseModel):
-    paper_ids: list[int] = Field(min_length=1, max_length=50)
+    paper_ids: list[int] = Field(min_length=1, max_length=500)
     convert: bool = False   # MinerU conversion per success is opt-in in batch
     #: which acquisition chain to run (GET /api/acquire/chains). Absent = the
     #: legacy OA-then-CDP loop below, unchanged.
@@ -1846,6 +1846,8 @@ def acquire_batch(body: AcquireBatchBody) -> dict:
     the legacy OA-then-CDP loop, unchanged."""
     if body.chain or body.chains:
         return _start_chain_batch(body)
+    if len(body.paper_ids) > 50:
+        raise HTTPException(422, "旧版批量获取一次最多接受 50 篇")
     return _start_legacy_acquire_batch(
         body.paper_ids, bool(body.convert),
         idempotency_key=body.idempotency_key, created_by="api")
@@ -2049,7 +2051,10 @@ def _acquisition_plan(names, ids, convert, key, created_by, retry_of=None):
         return _start_chain_batch(AcquireBatchBody(
             paper_ids=group, chain=name, convert=convert,
             idempotency_key=child_key), created_by=created_by)
+    from . import settings
+    window = settings.value(cfg, settings.find("acquire.fallback_window", cfg))
     return start_plan(db, _task_manager(), names, ids, launch, created_by=created_by,
+                      fallback_window=window,
                       key=key, convert=convert, retry_of=retry_of)
 
 
@@ -2065,6 +2070,9 @@ def _start_chain_batch(body: AcquireBatchBody, *,
         if body.chain:
             raise HTTPException(422, "chain 和 chains 只能选一项")
         return _acquisition_plan(body.chains, body.paper_ids, body.convert,
+                                 body.idempotency_key, created_by)
+    if len(body.paper_ids) > 50:
+        return _acquisition_plan([body.chain], body.paper_ids, body.convert,
                                  body.idempotency_key, created_by)
     chain = acquire.get(body.chain, cfg)
     if chain is None:

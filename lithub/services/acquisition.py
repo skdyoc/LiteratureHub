@@ -6,7 +6,7 @@ from . import tasks as tasks
 
 
 def start_plan(db, manager, names, ids, launch, *, created_by,
-               convert=False, key=None, retry_of=None):
+               convert=False, key=None, retry_of=None, fallback_window=0):
     ids = list(dict.fromkeys(ids))
     if not ids or len(ids) > 500 or not names or len(set(names)) != len(names):
         raise tasks.TaskInvalid("请选择 1 至 500 篇文献和不重复的获取来源")
@@ -21,13 +21,24 @@ def start_plan(db, manager, names, ids, launch, *, created_by,
         requires_inspection="cdp" in names)
     tid = parent["id"]
     if not reused:
-        manager.spawn(tid, _run, args=(db, manager, tid, names, ids, launch),
+        manager.spawn(tid, _run, args=(db, manager, tid, names, ids, launch, fallback_window),
                       name=f"acquisition-{tid}")
     return {"task_id": tid, "batch_id": None, "total": len(ids), "eligible": ids,
             "rejected": [], "chains": names, "state": parent["status"], "reused": reused}
 
+def _groups(names, ids, pending, fallback_window):
+    """Keep each child within its limit. Re-evaluate eligibility after each source."""
+    size = min(50, max(0, int(fallback_window))) if len(names) > 1 else 0
+    span = size or len(ids) or 1
+    for start in range(0, len(ids), span):
+        window = ids[start:start + span]
+        for index in range(len(names)):
+            remaining = [pid for pid in window if pid in pending]
+            for pos in range(0, len(remaining), 50):
+                yield index, start + pos, remaining[pos:pos + 50]
 
-def _run(db, manager, tid, names, ids, launch):
+
+def _run(db, manager, tid, names, ids, launch, fallback_window=0):
     if not tasks.start_task(db, tid, manager.boot_id).get("started"):
         return
     history = {pid: [] for pid in ids}
@@ -36,87 +47,86 @@ def _run(db, manager, tid, names, ids, launch):
     cancelled = False
     inspection = False
     try:
-        for name in names:
-            if not pending or cancelled:
+        for index, offset, group in _groups(names, ids, pending, fallback_window):
+            name = names[index]
+            next_name = names[index + 1] if index + 1 < len(names) else ""
+            if manager.should_stop(tid):
+                cancelled = True
                 break
-            remaining = pending.copy()
-            for offset in range(0, len(remaining), 50):
-                if manager.should_stop(tid):
-                    cancelled = True
-                    break
-                group = remaining[offset:offset + 50]
-                try:
-                    result = launch(name, group, f"plan-{tid}-{name}-{offset}")
-                except Exception as exc:
-                    result = {"rejected": [{"paper_id": pid, "reason": str(exc)[:400]}
-                                           for pid in group]}
-                reasons = {r["paper_id"]: r["reason"] for r in result.get("rejected", [])}
-                cid = result.get("task_id")
-                completed = set()
-                mirrored = {}
+            try:
+                tasks.update_state(db, tid, {"source": name, "next_source": next_name,
+                                             "group_size": len(group), "batch_id": None})
+                result = launch(name, group, f"plan-{tid}-{name}-{offset}")
+            except Exception as exc:
+                result = {"rejected": [{"paper_id": pid, "reason": str(exc)[:400]}
+                                       for pid in group]}
+            reasons = {r["paper_id"]: r["reason"] for r in result.get("rejected", [])}
+            cid = result.get("task_id")
+            completed = set()
+            mirrored = {}
 
-                def publish(pid, item, *, final=False):
-                    if pid in completed:
-                        return
-                    child_status = item.get("status")
-                    if cancelled and child_status in (None, "queued"):
-                        # No attempt was made on an item still waiting for the worker.
-                        return
-                    outcome = item.get("outcome") or ""
-                    reason = item.get("reason") or reasons.get(pid, "")
-                    via = item.get("via") or ""
-                    if not final and child_status in tasks.ITEM_ACTIVE_STATUSES:
-                        snapshot = child_status, outcome, reason, via
-                        if child_status != "queued" and mirrored.get(pid) != snapshot:
-                            tasks.update_item(db, tid, item_key=str(pid), status=child_status,
-                                              source=name, outcome=outcome, reason=reason,
-                                              via=via, started=True)
-                            mirrored[pid] = snapshot
-                        return
-                    success = (db.paper_row(pid) or {}).get("pdf_status") == "available"
-                    outcome = outcome or ("available" if success else "rejected")
-                    attempt = dict(source=name, outcome=outcome, reason=reason, via=via, task_id=cid)
-                    history[pid].append(attempt)
-                    if success or outcome == "skipped_by_user":
-                        pending.remove(pid)
-                    stopped = cancelled or child_status == "cancelled"
-                    done = success or pid not in pending or name == names[-1] or stopped
-                    status = ("succeeded" if success else "cancelled" if stopped
-                              else "failed" if done else "queued")
-                    tasks.update_item(db, tid, item_key=str(pid), status=status, started=bool(item),
-                                      outcome=outcome, reason=reason, source=name, via=via,
-                                      increment_attempts=True, result={"history": history[pid]},
-                                      finished=done, event_type="source_attempt", event_data=attempt,
-                                      event_message=f"{name} · {reason or outcome}")
-                    completed.add(pid)
+            def publish(pid, item, *, final=False):
+                if pid in completed:
+                    return
+                child_status = item.get("status")
+                if cancelled and (child_status in (None, "queued") or
+                                  (child_status == "cancelled" and not item.get("started_at"))):
+                    # No attempt was made on an item still waiting for the worker.
+                    return
+                outcome = item.get("outcome") or ""
+                reason = item.get("reason") or reasons.get(pid, "")
+                via = item.get("via") or ""
+                if not final and child_status in tasks.ITEM_ACTIVE_STATUSES:
+                    snapshot = child_status, outcome, reason, via
+                    if child_status != "queued" and mirrored.get(pid) != snapshot:
+                        tasks.update_item(db, tid, item_key=str(pid), status=child_status,
+                                          source=name, outcome=outcome, reason=reason,
+                                          via=via, started=True)
+                        mirrored[pid] = snapshot
+                    return
+                success = (db.paper_row(pid) or {}).get("pdf_status") == "available"
+                outcome = outcome or ("available" if success else "rejected")
+                attempt = dict(source=name, outcome=outcome, reason=reason, via=via, task_id=cid)
+                history[pid].append(attempt)
+                if success or outcome == "skipped_by_user":
+                    pending.remove(pid)
+                stopped = cancelled or child_status == "cancelled"
+                done = success or pid not in pending or name == names[-1] or stopped
+                status = ("succeeded" if success else "cancelled" if stopped
+                          else "failed" if done else "queued")
+                tasks.update_item(db, tid, item_key=str(pid), status=status, started=bool(item),
+                                  outcome=outcome, reason=reason, source=name, via=via,
+                                  increment_attempts=True, result={"history": history[pid]},
+                                  finished=done, event_type="source_attempt", event_data=attempt,
+                                  event_message=f"{name} · {reason or outcome}")
+                completed.add(pid)
 
-                items = {}
-                if cid:
-                    children.append(cid)
-                    tasks.update_state(db, tid, {"children": children, "source": name,
-                                                  "batch_id": result.get("batch_id")})
-                    for pid in group:
-                        if pid in reasons:
-                            publish(pid, {}, final=True)
-                    while True:
-                        child = tasks.get_task(db, cid)
-                        if child["status"] not in tasks.ACTIVE_STATUSES:
-                            break
-                        if manager.should_stop(tid):
-                            manager.request_cancel(cid)
-                            cancelled = True
-                            break
-                        for row in tasks.list_items(db, cid):
-                            if row["paper_id"] in group:
-                                publish(row["paper_id"], row)
-                        time.sleep(0.25)
-                    items = {it["paper_id"]: it for it in tasks.list_items(db, cid)}
-                    inspection |= bool(child.get("inspection_required"))
-                    cancelled |= child["status"] == "cancelled"
+            items = {}
+            if cid:
+                children.append(cid)
+                tasks.update_state(db, tid, {"children": children, "source": name,
+                                              "batch_id": result.get("batch_id")})
                 for pid in group:
-                    publish(pid, items.get(pid, {}), final=True)
-                if cancelled:
-                    break
+                    if pid in reasons:
+                        publish(pid, {}, final=True)
+                while True:
+                    child = tasks.get_task(db, cid)
+                    if child["status"] not in tasks.ACTIVE_STATUSES:
+                        break
+                    if not cancelled and manager.should_stop(tid):
+                        manager.request_cancel(cid)
+                        cancelled = True
+                    for row in tasks.list_items(db, cid):
+                        if row["paper_id"] in group:
+                            publish(row["paper_id"], row)
+                    time.sleep(0.25)
+                items = {it["paper_id"]: it for it in tasks.list_items(db, cid)}
+                inspection |= bool(child.get("inspection_required"))
+                cancelled |= child["status"] == "cancelled"
+            for pid in group:
+                publish(pid, items.get(pid, {}), final=True)
+            if cancelled:
+                break
         if cancelled:
             for row in tasks.list_items(db, tid):
                 if row["status"] in tasks.ITEM_ACTIVE_STATUSES:

@@ -59,7 +59,16 @@ class DownloadSession(requests.Session):
                 self.route = "未选到代理，已阻止直连"
                 raise requests.exceptions.ProxyError(self.route)
             if self.report:
-                self.report(f"Sci-Hub 请求 {self.attempts} · {urlsplit(request.url).hostname} · {self.route}")
+                timeout = kwargs.get("timeout")
+                if isinstance(timeout, tuple) and len(timeout) == 2:
+                    limit = f" · 连接 {timeout[0]} 秒 / 读取 {timeout[1]} 秒"
+                elif isinstance(timeout, (float, int)):
+                    limit = f" · 超时 {timeout} 秒"
+                else:
+                    limit = ""
+                phase = "读取 PDF" if kwargs.get("stream") else "查询 DOI"
+                self.report(f"Sci-Hub 请求 {self.attempts} · {urlsplit(request.url).hostname} · "
+                            f"{self.route} · {phase}{limit}")
             return super().send(request, **kwargs)
         except (requests.ConnectionError, requests.Timeout) as exc:
             self.network_errors += 1

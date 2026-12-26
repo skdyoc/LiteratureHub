@@ -29,6 +29,7 @@ ORIGINAL = {
     "acquire.options.multisource.proxy_yaml": "",
     "acquire.options.multisource.private_vpn": False,
     "acquire.options.multisource.vpn_start_timeout": 25,
+    "acquire.fallback_window": 0,
     "acquire.options.multisource.skip_verification": False,
     "connectors.scihub.max_retries": 2,
     "acquire.options.multisource.scihub_timeout": 60,

@@ -183,9 +183,7 @@ def wait_all(timeout: float = 30.0) -> None:
 
 def _eligibility(db, paper_ids: list[int], skip_group: str
                  ) -> tuple[list[int], list[dict]]:
-    marked = db.skipped_paper_ids()
-    skip_gid = db.group_id_by_name(skip_group) if skip_group else None
-    archived = set(db.group_paper_ids(skip_gid)) if skip_gid else set()
+    # CDP 的跳过记录和无权限分组只约束出版商浏览器。保留旧调用签名。
     eligible: list[int] = []
     rejected: list[dict] = []
     for pid in paper_ids:
@@ -196,12 +194,6 @@ def _eligibility(db, paper_ids: list[int], skip_group: str
             rejected.append({"paper_id": pid, "reason": "pdf already available"})
         elif not (row.get("doi") or "").strip():
             rejected.append({"paper_id": pid, "reason": "no doi"})
-        elif pid in marked:
-            rejected.append({"paper_id": pid, "reason":
-                             "已记住:这篇文献需人工获取(在面板可撤销)"})
-        elif pid in archived:
-            rejected.append({"paper_id": pid, "reason":
-                             f"已归档为「{skip_group}」(从该分组移除后可重试)"})
         else:
             eligible.append(pid)
     return eligible, rejected

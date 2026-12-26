@@ -1,5 +1,6 @@
 """Read the same durable tasks as the CLI. Closing this view never cancels work."""
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from PySide6 import QtCore as C, QtGui, QtWidgets as W
 from . import theme, workers
@@ -77,6 +78,19 @@ class TaskCenter(W.QDialog):
         self.bar = W.QProgressBar()
         self.bar.setTextVisible(False)
         root.addWidget(self.bar)
+        self.live = W.QWidget()
+        line = W.QHBoxLayout(self.live)
+        line.setContentsMargins(0, 0, 0, 0)
+        self.activity = W.QLabel()
+        self.activity.setAccessibleName("当前下载与等待时间")
+        self.activity.setTextFormat(C.Qt.PlainText)
+        self.activity.setWordWrap(True)
+        self.activity.setTextInteractionFlags(C.Qt.TextSelectableByMouse)
+        line.addWidget(self.activity, 1)
+        self.locate_active = theme.button("定位当前篇", slot=self.focus_active)
+        line.addWidget(self.locate_active)
+        self.live.hide()
+        root.addWidget(self.live)
         pane = W.QSplitter()
         pane.setChildrenCollapsible(False)
         self.list = W.QListWidget()
@@ -267,6 +281,7 @@ class TaskCenter(W.QDialog):
         self.bar.setStyleSheet(f"QProgressBar::chunk {{background:{color};border-radius:3px}}")
 
         self._issues = []
+        self._active_row = None
         selected = pending = None
         with C.QSignalBlocker(self.table):
             self.table.clear()
@@ -277,6 +292,10 @@ class TaskCenter(W.QDialog):
                 if it["status"] == "queued" and it.get("attempts") and task.get("task_type") == "acquire_plan":
                     status = "待换源"
                 row = W.QTreeWidgetItem([label, status])
+                if it["status"] in ("running", "awaiting_user"):
+                    if self._active_row is None or it["status"] == "awaiting_user":
+                        self._active_row = row
+                    row.setToolTip(1, self.stage(it))
                 if it["status"] in FAILED or it["status"] == "awaiting_user":
                     self._issues.append(row)
                     ink = "#ab3939" if it["status"] in FAILED else "#a45a13"
@@ -292,7 +311,7 @@ class TaskCenter(W.QDialog):
                 if pid and self.pending.get("paper_id") == pid:
                     pending = row
             first_issue = self._issues[0] if self._issues else None
-            target = selected or pending or first_issue or self.table.topLevelItem(0)
+            target = selected or pending or self._active_row or first_issue or self.table.topLevelItem(0)
             if target:
                 self.table.setCurrentItem(target)
             if same_task:
@@ -300,8 +319,67 @@ class TaskCenter(W.QDialog):
                 self.table.verticalScrollBar().setValue(scroll)
             elif pending:
                 self.table.scrollToItem(pending)
+        self.display_activity()
         self.update_actions()
         self.show_item(preserve_scroll=same_task and keep is not None and selected is not None)
+
+    @staticmethod
+    def source_name(name):
+        return {"multisource": "多源下载", "multisource_module": "原模块",
+                "cdp": "CDP 出版商浏览器"}.get(name, name or "准备中")
+
+    @staticmethod
+    def elapsed(start, end=None):
+        try:
+            until = datetime.fromisoformat(end) if end else datetime.now(timezone.utc)
+            seconds = max(0, int((until - datetime.fromisoformat(start)).total_seconds()))
+        except (ValueError, TypeError, OverflowError):
+            return "时间未知"
+        minutes, seconds = divmod(seconds, 60)
+        return f"{minutes} 分 {seconds:02d} 秒" if minutes else f"{seconds} 秒"
+
+    @staticmethod
+    def stage(it):
+        value = (it.get("outcome") or "").removeprefix("fetching: ")
+        label = {"verification_required": "镜像要求验证", "site_unreachable": "无法连接",
+                 "downloaded": "PDF 已保存", "rejected": "未发起请求", "fetching": "正在请求",
+                 "multisource": "正在准备多源下载", "no_oa_version": "未取得全文"}.get(value, value)
+        reason = it.get("reason")
+        if reason == "no doi":
+            reason = "缺少 DOI，请先补齐题录"
+        return " · ".join(str(x) for x in (label, reason) if x)
+
+    def display_activity(self):
+        task = self.task
+        active = task.get("status") in ACTIVE and task.get("task_type") in (
+            "acquire", "acquire_plan", "cdp_batch", "acquire_legacy")
+        self.live.setVisible(active)
+        if not active:
+            return
+        state = task.get("state") or {}
+        row = self._active_row
+        self.locate_active.setEnabled(row is not None)
+        it = row.data(0, C.Qt.UserRole) if row else {}
+        source = self.source_name(it.get("source") or state.get("source") or state.get("chain")
+                                  or ("cdp" if task["task_type"] == "cdp_batch" else None))
+        stage = self.stage(it) or ("等待处理验证" if self.pending else "正在准备下一步")
+        if task.get("cancel_requested"):
+            stage = "停止中，等待当前请求结束 · " + stage
+        title = f"#{it['paper_id']}  " if it.get("paper_id") else ""
+        info = [source, title + stage]
+        if it.get("updated_at"):
+            info.append("此步骤已用 " + self.elapsed(it["updated_at"]))
+        if task.get("started_at"):
+            info.append("总耗时 " + self.elapsed(task["started_at"]))
+        if state.get("next_source"):
+            info.append(f"每组 {state.get('group_size', '?')} 篇，未取得的转交 " +
+                        self.source_name(state["next_source"]))
+        self.activity.setText("   ·   ".join(info))
+
+    def focus_active(self):
+        if self._active_row is not None:
+            self.table.setCurrentItem(self._active_row)
+            self.table.scrollToItem(self._active_row, W.QAbstractItemView.PositionAtCenter)
 
     def locate_issue(self):
         if not self.next_issue.isEnabled() or not self._issues:
@@ -323,9 +401,11 @@ class TaskCenter(W.QDialog):
             reason = pending.get("reason") or ""
             lines.append(f"请在出版商浏览器完成验证\n{reason}".rstrip())
         if it.get("source") and it.get("status") in ("running", "awaiting_user"):
-            lines.append("当前来源  " + it["source"])
+            lines.append("当前来源  " + self.source_name(it["source"]))
         if it.get("outcome") or it.get("reason"):
-            lines.append(" · ".join(str(it[key]) for key in ("outcome", "reason") if it.get(key)))
+            lines.append(self.stage(it))
+        if it.get("started_at"):
+            lines.append("本篇耗时  " + self.elapsed(it["started_at"], it.get("finished_at")))
         for record in (it.get("result") or {}).get("history", []):
             line = " · ".join(str(record[key]) for key in ("source", "via", "outcome", "reason")
                               if record.get(key))

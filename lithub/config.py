@@ -63,6 +63,7 @@ DEFAULTS: dict[str, Any] = {
     # 获取链路(lithub/acquire/):app 窗口「获取链路」下拉框的默认值
     "acquire": {
         "default_chain": "multisource",          # 用户没选过时先走哪条
+        "fallback_window": 0,
         "fallback": True,                        # 第一条失败后自动换下一条
         "extensions_dir": "extensions/acquire",  # 数据根下的热插拔链路目录
     },

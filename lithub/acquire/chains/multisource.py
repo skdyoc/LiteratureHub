@@ -149,7 +149,7 @@ VPN_START_TIMEOUT = Switch(
     min=1, max=300, origin="新加的可选项", hint="等待本程序启动的代理内核监听本机端口。")
 SKIP_VERIFICATION = Switch(
     f"{_OPT}.skip_verification", "本批次跳过已要求验证的镜像", False, group=G_SH,
-    origin="新加的可选项", hint="收到验证页后，当前下载批次内不再请求该站。新批次会重新尝试。")
+    origin="新加的可选项", hint="不同 DOI 可能返回不同结果。开启后，只要一篇遇到验证，本组其余论文将不再尝试该镜像，可能漏下可用的 PDF。")
 PROXY_YAML = Switch(
     f"{_OPT}.proxy_yaml", "代理列表 YAML 文件", "", group=G_PROXY, kind="str",
     placeholder="config/proxies.yaml",
@@ -342,6 +342,7 @@ class Chain(AcquireChain):
             if url in seen:
                 continue
             seen.add(url)
+            ctx.report(pid, f"fetching: {via} · 获取全文 · {urlparse(url).hostname or '未知站点'}")
             path, why = _fetch(url, workdir, ctx.option("oa_env_proxy"))
             if path is not None:
                 return {"status": DOWNLOADED, "pdf_path": str(path), "via": via}
@@ -350,7 +351,8 @@ class Chain(AcquireChain):
 
         # 「没找到」和「找到了但都没取到」是两回事:后者换个链路(带机构权限的
         # 浏览器)可能就拿得到,原因里要说清楚是谁、为什么拒的
-        oa_note = ("没有找到开放获取版本" if not tried else
+        oa_note = ("未启用开放获取来源" if not any(ctx.option(k) for k in ("unpaywall", "openalex", "mdpi")) else
+                   "没有找到开放获取版本" if not tried else
                    f"找到 {tried} 个开放获取地址但都没取到(最后一个 {last_why})")
 
         # ---- 2) Sci-Hub ----
@@ -411,6 +413,7 @@ class Chain(AcquireChain):
         if ctx.option("unpaywall"):
             client = self._unpaywall(ctx)
             if client is not None:
+                ctx.report(pid, "fetching: Unpaywall · 查询开放版本")
                 ctx.db.record_api_call("unpaywall", pid, "query")
                 try:
                     from ...connectors.literature_downloader.unpaywall_client import (
@@ -425,6 +428,7 @@ class Chain(AcquireChain):
         if ctx.cancelled():
             return
         if ctx.option("openalex"):
+            ctx.report(pid, "fetching: OpenAlex · 查询开放版本")
             ctx.db.record_api_call("openalex", pid, "get_by_doi")
             try:
                 cand = openalex.get_by_doi(
@@ -441,6 +445,7 @@ class Chain(AcquireChain):
             return
         if not doi.lower().startswith(_MDPI_PREFIX):
             return
+        ctx.report(pid, "fetching: MDPI · 查找 PDF 地址")
         guess = _mdpi_pdf(doi, ctx, pid)
         if guess:
             yield "mdpi", guess

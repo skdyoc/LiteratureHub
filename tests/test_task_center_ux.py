@@ -83,6 +83,26 @@ def test_filters_follow_latest_selection_after_poll(dialog):
     assert [dialog.list.item(i).data(QtCore.Qt.UserRole)
             for i in range(dialog.list.count())] == [1, 3]
 
+def test_live_step_and_focus_follow_active_paper_without_stealing_selection(dialog):
+    task = dict(id=710, task_type="acquire_plan", status="running",
+                started_at="2026-01-01T00:00:00+00:00",
+                state={"source": "multisource", "next_source": "cdp", "group_size": 3},
+                items=[dict(id=11, item_key="11", paper_id=11, status="queued", attempts=1),
+                       dict(id=21, item_key="21", paper_id=21, status="running",
+                            updated_at="2026-01-01T00:00:00+00:00",
+                            outcome="fetching: Sci-Hub 请求 1 · mirror.test")])
+    dialog.render(task)
+    assert dialog.live.isVisible()
+    assert all(word in dialog.activity.text() for word in ("#21", "mirror.test", "CDP", "此步骤已用", "总耗时"))
+    dialog.table.setCurrentItem(dialog.table.topLevelItem(0))
+    dialog.render(task)
+    assert dialog.table.currentItem() == dialog.table.topLevelItem(0)
+    dialog.locate_active.click()
+    assert dialog.table.currentItem() == dialog.table.topLevelItem(1)
+    assert dialog.elapsed("2026-01-01T00:00:00+00:00", "2026-01-01T00:01:03+00:00") == "1 分 03 秒"
+    dialog.render(dict(task, status="cancelled"))
+    assert not dialog.live.isVisible()
+
 
 def test_poll_keeps_selection_scroll_and_failure_details(dialog):
     dialog.table.setCurrentItem(dialog.table.topLevelItem(20))

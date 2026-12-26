@@ -157,6 +157,10 @@ class Switch:
 # 顺序就是「设置」窗口里的顺序(链路自己声明的开关排在这些前面)。
 
 BUILTIN: tuple[Switch, ...] = (
+    Switch("acquire.fallback_window", "每处理多少篇就切换到下一来源", 0,
+           group="批量获取全文", kind=INT, min=0, max=50, origin="新加的可选项",
+           hint="仅对自动换源生效。填 1 可逐篇交给下一来源，填 0 则等全部文献处理完再换源。"
+                "分组较小时代理启动次数可能增加。"),
     # ---- 浏览器下载 (CDP) ----
     Switch("connectors.cdp.domain_gate", "首次进入每个出版商域名时暂停等确认", True,
            group="浏览器下载 (CDP)", origin="原有配置项",
