@@ -153,13 +153,15 @@ def gui(client, papers_root):
     """A main window over the temporary library - with the synthetic papers imported,
     exactly as a user's first run would leave it (3 papers, 2 with Markdown)."""
     import lithub.main as m
-    r = client.post("/api/import", json={"root": str(papers_root), "enrich": False})
+    r = client.post("/api/v1/import", json={"root": str(papers_root), "enrich": False})
     assert r.status_code == 200 and len(r.json()["papers"]) == 3, r.text
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     _look_like_the_real_app_once(app)
     transport = SyncAsgi(m.app)
+    from lithub.core.bootstrap import current_context
+    token = current_context().owner.token("desktop_owner")
     win = MainWindow("http://testserver", owns_service=False, transport=transport,
-                     store=store_mod.MemoryKV(), poll_interval=0.01)
+                     store=store_mod.MemoryKV(), poll_interval=0.01, token=token)
     win._transport = transport
     win.show()
     win.boot()
@@ -264,6 +266,10 @@ def _button(widget, text: str) -> QtWidgets.QAbstractButton:
     return next(b for b in widget.findChildren(QtWidgets.QAbstractButton) if b.text() == text)
 
 
+def _action(widget, text: str) -> QtGui.QAction:
+    return next(action for action in widget.findChildren(QtGui.QAction) if action.text() == text)
+
+
 def _click_row(win: MainWindow, row: int, col: int, shift: bool = False) -> None:
     """A real mouse click on a table cell (the checkbox column ticks, any other column opens).
     The mouse is over the VIEWPORT: its events are what the table handles."""
@@ -280,7 +286,10 @@ def test_the_window_boots_against_the_temporary_library(gui):
     assert len(_ids(win)) == 3
     chip = win.stat_chip.text()
     assert chip.startswith("3 篇 / 3 PDF / 2 MD / ") and chip.endswith(" 文件")
-    assert win.chainbar.isVisible() and win.chain_select.count() >= 3
+    assert not win.chainbar.isVisible() and win.chain_select.count() >= 3
+    win.chainbar_action.trigger()
+    assert win.chainbar.isVisible()
+    win.chainbar_action.trigger()
     assert {c["name"] for c in win.chains} >= {"multisource", "multisource_module", "cdp"}
     assert win.chain == win.chain_default == "multisource" and win.chain_fallback.isChecked()
     assert not win.chain_ask.isChecked()
@@ -292,11 +301,12 @@ def test_the_window_boots_against_the_temporary_library(gui):
     assert win.sidebar.c_all.text() == "3" and win.sidebar.c_nomd.text() == "1" and win.sidebar.c_nopdf.text() == "0"
     assert win.list_title.text() == "全部文献" and win.sort == "updated_desc"
     assert win.detail.paper_id is None and not win.empty.isVisible()
-    assert win.ui_build and win.store.get("lh.acquire.chain") is None   # nothing remembered yet
+    assert win.store.get("lh.acquire.chain") is None                    # nothing remembered yet
     assert "已连接" in win.conn.text()
     assert {b.text() for b in win.findChildren(QtWidgets.QPushButton)} >= {
-        "搜索", "导入目录…", "导入PDF", "在线搜索(Elsevier)", "审核队列", "重复处理", "知识库问答", "⚙ 设置",
-        "⚙ 下载选项"}
+        "搜索", "在线搜索(Elsevier)", "知识库问答", "设置", "⚙ 下载选项"}
+    assert {a.text() for a in win.findChildren(QtGui.QAction)} >= {
+        "导入目录…", "导入PDF", "审核队列", "重复处理"}
     shot(win, "01-main")
 
 
@@ -317,6 +327,8 @@ def test_clicking_a_row_shows_the_paper(gui):
     assert {b.text() for b in d.findChildren(QtWidgets.QPushButton)} >= {
         "打开PDF", "预览MD", "保存修改", "补全元数据", "智能补齐", "引用 BibTeX", "引用 GB/T 7714",
         "转MD (MinerU)", "获取PDF", "移出库", "AI 摘要", "研究要点", "标签建议", "相似文献 Top5", "问这篇"}
+    assert d.tabs.tabText(d.tabs.currentIndex()) == "概览"
+    assert not d.f_title.isVisible()
     shot(win, "02-detail")
 
 
@@ -332,7 +344,7 @@ def test_markdown_preview_shows_the_server_side_html(gui):
     assert "introduction" in html and "abstract" in html and "<img" in html
     assert win.detail.md.base == "http://testserver/"    # images resolve against the service
     # the image is fetched through the SAME client (no other channel) - once, then cached
-    url = f"http://testserver/api/papers/{row['id']}/images/aaa111.jpg"
+    url = f"http://testserver/api/v1/papers/{row['id']}/images/aaa111.jpg"
     assert [str(r.url) for r in win._transport.requests if "/images/" in str(r.url)] == [url]
     seen = len(win._transport.requests)
     win.detail.md.loadResource(2, QtCore.QUrl(url))      # 2 = QTextDocument.ImageResource
@@ -413,6 +425,7 @@ def test_ticking_by_mouse_quick_select_select_all_and_shift_range(gui, toasts):
     assert win.checked == set(ids) and win.table.header._checked
     _click_row(win, 1, PaperTableModel.COL_CHECK)        # untick the middle one
     assert win.checked == {ids[0], ids[2]} and not win.table.header._checked
+    win.table.set_compact(True)
     QtTest.QTest.mouseClick(win.table.header.viewport(), QtCore.Qt.MouseButton.LeftButton,
                             pos=QtCore.QPoint(15, win.table.header.height() // 2))      # the header's box
     assert win.checked == set(ids)                       # not all were → now all
@@ -424,7 +437,7 @@ def test_ticking_by_mouse_quick_select_select_all_and_shift_range(gui, toasts):
     no_md = {i for i in ids if next(r for r in win._rows if r["id"] == i)["md_status"] != "available"}
     assert win.checked == no_md and toasts[-1] == (f"已选中当前列表中 {len(no_md)} 篇(MD未收录)", False)
     shot(win, "04-bulkbar")
-    _button(win, "PDF已收录").click()
+    _action(win, "PDF已收录").trigger()
     assert win.checked == set(ids)
     _button(win, "取消选择").click()
     assert win.checked == set() and not win.bulkbar.isVisible()
@@ -437,7 +450,7 @@ def test_ticking_by_mouse_quick_select_select_all_and_shift_range(gui, toasts):
 
 def test_bulk_add_and_remove_to_and_from_a_group(gui, client, toasts):
     win = gui
-    g = client.post("/api/groups", json={"name": "批量测试", "kind": "manual"}).json()
+    g = client.post("/api/v1/groups", json={"name": "批量测试", "kind": "manual"}).json()
     win.refresh_groups()
     settle(win)
     ids = _ids(win)
@@ -446,34 +459,31 @@ def test_bulk_add_and_remove_to_and_from_a_group(gui, client, toasts):
     win.bk_group.setCurrentIndex(win.bk_group.findData(g["id"]))
     win.bulk_group("add")
     settle(win)
-    assert next(x for x in client.get("/api/groups").json() if x["id"] == g["id"])["count"] == 3
+    assert next(x for x in client.get("/api/v1/groups").json() if x["id"] == g["id"])["count"] == 3
     assert win.sidebar._group_buttons[g["id"]].text() == "批量测试"
     win.bulk_group("remove")
     settle(win)
-    assert next(x for x in client.get("/api/groups").json() if x["id"] == g["id"])["count"] == 0
+    assert next(x for x in client.get("/api/v1/groups").json() if x["id"] == g["id"])["count"] == 0
     win.bk_group.setCurrentIndex(0)
     win.bulk_group("add")
     assert toasts[-1] == ("请先在下拉框选择一个分组", False)
 
 
-def test_bulk_remove_needs_two_confirmations(gui, client, answers, toasts):
+def test_bulk_remove_cancel_is_distinct_from_keeping_managed_files(gui, client, monkeypatch, toasts):
     win = gui
     ids = _ids(win)
     win.checked = set(ids)
     win.refresh_bulkbar()
-    win.bulk_remove()                                    # answered 取消 on the first question
-    settle(win)
-    assert client.get("/api/stats").json()["papers"] == 3
-    answers.confirm += [True, False]                     # wants the files gone, then backs out of the final check
+    monkeypatch.setattr(widgets, "confirm_with_option", lambda *_: None)
     win.bulk_remove()
     settle(win)
-    assert client.get("/api/stats").json()["papers"] == 3
-    assert len(answers.confirm_log) == 4
-    answers.confirm += [True, True]
+    assert client.get("/api/v1/stats").json()["papers"] == 3
+    assert win.checked == set(ids)
+    monkeypatch.setattr(widgets, "confirm_with_option", lambda *_: False)
     win.bulk_remove()
     settle(win)
-    assert client.get("/api/stats").json()["papers"] == 0
-    assert toasts[-1] == ("已移除 3/3(受管附件删除=true;原文件未动)", False)
+    assert client.get("/api/v1/stats").json()["papers"] == 0
+    assert toasts[-1] == ("已移除 3/3(受管附件删除=false;原文件未动)", False)
     assert win.checked == set() and not win.bulkbar.isVisible() and win.model.rowCount() == 0
     assert win.empty.isVisible()
 
@@ -485,12 +495,12 @@ def test_groups_new_rename_delete_and_filter(gui, client, answers):
     answers.prompt += ["风能"]                           # 新建手动分组名称
     win.new_group()
     settle(win)
-    g = next(x for x in client.get("/api/groups").json() if x["name"] == "风能")
+    g = next(x for x in client.get("/api/v1/groups").json() if x["name"] == "风能")
     assert g["kind"] == "manual"
     answers.prompt += ["year", "2025", "year=2025"]      # rule type, rule value, name (as proposed)
     win.new_smart_group()
     settle(win)
-    groups = client.get("/api/groups").json()
+    groups = client.get("/api/v1/groups").json()
     smart = next(x for x in groups if x["kind"] == "smart")
     assert smart["name"] == "year=2025" and smart["criteria"] == {"by": "year", "value": 2025}
     assert win.bk_group.findData(g["id"]) >= 0 and win.bk_group.findData(smart["id"]) < 0   # manual only
@@ -508,23 +518,23 @@ def test_groups_new_rename_delete_and_filter(gui, client, answers):
     answers.prompt += ["海上风能"]                       # 分组重命名
     win.rename_group(g)
     settle(win)
-    assert next(x for x in client.get("/api/groups").json() if x["id"] == g["id"])["name"] == "海上风能"
+    assert next(x for x in client.get("/api/v1/groups").json() if x["id"] == g["id"])["name"] == "海上风能"
     assert win.sidebar._group_buttons[g["id"]].text() == "海上风能"
     answers.prompt += [""]                               # an empty name changes nothing
     win.rename_group(g)
     settle(win)
-    assert any(x["id"] == g["id"] for x in client.get("/api/groups").json())
+    assert any(x["id"] == g["id"] for x in client.get("/api/v1/groups").json())
 
     answers.confirm += [False]
     win.delete_group(g)
     settle(win)
-    assert any(x["id"] == g["id"] for x in client.get("/api/groups").json())
+    assert any(x["id"] == g["id"] for x in client.get("/api/v1/groups").json())
     win.sidebar._group_buttons[g["id"]].click()         # filter by it, then delete it while it is the active filter
     settle(win)
     answers.confirm += [True]
     win.delete_group(g)
     settle(win)
-    assert not any(x["id"] == g["id"] for x in client.get("/api/groups").json())
+    assert not any(x["id"] == g["id"] for x in client.get("/api/v1/groups").json())
     assert win.filter.group_id is None and win.list_title.text() == "全部文献" and win.model.rowCount() == 3
     assert g["id"] not in win.sidebar._group_buttons
 
@@ -533,10 +543,10 @@ def test_an_empty_or_cancelled_group_name_creates_nothing(gui, client, answers):
     win = gui
     win.new_group()
     settle(win)
-    assert client.get("/api/groups").json() == []
+    assert client.get("/api/v1/groups").json() == []
     win.new_smart_group()
     settle(win)
-    assert client.get("/api/groups").json() == []
+    assert client.get("/api/v1/groups").json() == []
 
 
 # ================================================================ detail actions
@@ -552,35 +562,225 @@ def test_saving_the_detail_form_marks_the_fields_manual(gui, client, toasts):
     win.detail.f_notes.setPlainText("  一条笔记  ")        # the multi-line box is read too
     win.detail.save()
     settle(win)
-    d = client.get(f"/api/papers/{pid}").json()
+    d = client.get(f"/api/v1/papers/{pid}").json()
     assert d["title"] == "改过的标题" and d["keywords"] == ["a", "b", "c"] and d["year"] == 2001
     assert d["notes"] == "一条笔记"
     assert {p["field"]: p["source"] for p in d["provenance"]}["title"] == "manual"
-    assert toasts[-1][0].startswith("已保存(标记为 manual,置信度1.0,不会被自动来源覆盖):")
+    assert toasts[-1][0].startswith("已保存(仅修改字段标记为 manual,置信度1.0):")
     assert win.model.data(win.model.index(0, PaperTableModel.COL_TITLE)) == "改过的标题"   # the list picked it up
 
 
 def test_removing_a_tag_and_the_record(gui, client, answers, toasts):
     win = gui
     pid = _ids(win)[0]
-    client.post(f"/api/papers/{pid}/tags", json={"name": "待删"})
+    client.post(f"/api/v1/papers/{pid}/tags", json={"name": "待删"})
     win.select_paper(pid)
     settle(win)
-    chip = _button(win.detail, "待删 ✕")
+    chip = _button(win.detail, "待删 ×")
     chip.click()
     settle(win)
-    assert "待删" not in client.get(f"/api/papers/{pid}").json()["tags"]
-    assert not any(b.text() == "待删 ✕" for b in win.detail.findChildren(QtWidgets.QAbstractButton))
+    assert "待删" not in client.get(f"/api/v1/papers/{pid}").json()["tags"]
+    assert not any(b.text() == "待删 ×" for b in win.detail.findChildren(QtWidgets.QAbstractButton))
     answers.confirm += [False]
     win.detail.remove_record()
     settle(win)
-    assert client.get("/api/stats").json()["papers"] == 3
+    assert client.get("/api/v1/stats").json()["papers"] == 3
     answers.confirm += [True]
     win.detail.remove_record()
     settle(win)
-    assert client.get("/api/stats").json()["papers"] == 2
+    assert client.get("/api/v1/stats").json()["papers"] == 2
     assert toasts[-1] == ("已移出库(文件未动)", False)
     assert win.detail.paper_id is None and win.model.rowCount() == 2
+
+
+def test_unsaved_draft_belongs_to_one_paper_and_sends_only_changed_fields(gui, monkeypatch):
+    win = gui
+    first, second = _ids(win)[:2]
+    win.select_paper(first)
+    settle(win)
+    revision = win.detail._revision
+    win.detail.f_notes.setPlainText("第一篇的笔记")
+    win.select_paper(second)
+    settle(win)
+    assert win.detail.f_notes.toPlainText() != "第一篇的笔记"
+    win.select_paper(first)
+    settle(win)
+    assert win.detail.f_notes.toPlainText() == "第一篇的笔记"
+    sent = []
+    patch = win.api.patch
+
+    def record(path, body):
+        sent.append((path, body))
+        return patch(path, body)
+
+    monkeypatch.setattr(win.api, "patch", record)
+    win.detail.save()
+    settle(win)
+    assert sent == [(paths.PAPER.format(first), {
+        "notes": "第一篇的笔记", "expected_revision": revision,
+    })]
+    assert not win.detail.has_drafts()
+
+
+def test_paper_scope_clears_detail_and_preserves_draft(answers, gui, client):
+    answers.confirm.append(True)
+    win = gui
+    pid = _ids(win)[0]
+    win.select_paper(pid)
+    settle(win)
+    win.detail.f_notes.setPlainText("离开搜索之前")
+    win.select_all(True)
+    win.search.setText("暂无这篇论文")
+    win.do_search()
+    assert not win._rows and not win.checked and win.detail.paper_id is None
+    settle(win)
+    assert win.empty.isVisible() and not win.retry_list.isVisible()
+    assert win.selected_id is None and win.detail.has_drafts()
+    win.search.setFocus()
+    win.search.selectAll()
+    QtTest.QTest.keyClick(win.search, QtCore.Qt.Key.Key_Backspace)
+    settle(win)
+    assert win.query == "" and len(win._rows) == 3
+    win.select_paper(pid)
+    settle(win)
+    assert win.detail.f_notes.toPlainText() == "离开搜索之前"
+    win.detail.save()
+    settle(win)
+    assert client.patch(paths.PAPER.format(pid), json={"title": "海上风机仿真"}).is_success
+    win.search.setText("风机")
+    win.do_search()
+    settle(win)
+    assert _ids(win) == [pid] and "风机" in win._rows[0]["snippet"]
+    win.reset_query.click()
+    settle(win)
+    assert win.query == "" and len(win._rows) == 3
+
+
+def test_failed_list_has_retry_and_ignores_late_error(gui, monkeypatch):
+    win = gui
+    captured = []
+    with monkeypatch.context() as m:
+        m.setattr(win, "run", lambda *a, **kw: captured.append(kw))
+        win.load_papers()
+        win.search.setText("catalyst")
+        win.do_search()
+        captured[1]["fail"](ApiError("offline", None))
+        assert win.retry_list.isVisible() and not win._rows
+        assert "失败" in win.empty.text()
+    win.retry_list.click()
+    settle(win)
+    ids = _ids(win)
+    assert ids and not win.retry_list.isVisible()
+    captured[0]["fail"](ApiError("late", None))
+    assert _ids(win) == ids and not win.retry_list.isVisible()
+
+
+def test_keyboard_moves_detail_and_space_toggles_current_row(gui):
+    win = gui
+    first, second = _ids(win)[:2]
+    _click_row(win, 0, PaperTableModel.COL_TITLE)
+    settle(win)
+    QtTest.QTest.keyClick(win.table, QtCore.Qt.Key.Key_Down)
+    settle(win)
+    assert win.selected_id == win.detail.paper_id == second
+    QtTest.QTest.keyClick(win.table, QtCore.Qt.Key.Key_Space)
+    assert win.checked == {second}
+    QtTest.QTest.keyClick(win.table, QtCore.Qt.Key.Key_Up)
+    settle(win)
+    assert win.detail.paper_id == first and win.checked == {second}
+
+
+def test_workspace_resizes_and_keeps_pane_choice(gui):
+    win = gui
+    win.resize(1360, 810)
+    settle(win)
+    assert win.sidebar.isVisible() and win.detail.isVisible()
+    win.sidebar_button.click()
+    assert not win.sidebar.isVisible()
+    win.select_all(True)
+    win.resize(820, 640)
+    settle(win)
+    assert win.width() == 820 and win.bulkbar.isVisible()
+    win.list_count.setText("668 篇")
+    QtWidgets.QApplication.processEvents()
+    assert not win.list_count.isVisible()
+    assert not win.quick_button.geometry().intersects(win.sort_box.geometry())
+    assert not win.sort_box.geometry().intersects(win.view_toggle.geometry())
+    assert win.bulk_layout.direction() == QtWidgets.QBoxLayout.TopToBottom
+    assert win.detail.isVisible() and not win.sidebar.isVisible()
+    win.sidebar_button.click()
+    assert win.sidebar.isVisible() and not win.detail.isVisible()
+    win.sidebar.btn_nomd.click()
+    settle(win)
+    assert not win.sidebar.isVisible() and win.detail.isVisible()
+    win.resize(1360, 810)
+    settle(win)
+    assert not win.sidebar.isVisible() and win.detail.isVisible()
+    assert win.bulk_layout.direction() == QtWidgets.QBoxLayout.LeftToRight
+    assert win.list_count.isVisible()
+
+
+def test_workspace_list_shortcuts_and_context_menu(gui, monkeypatch):
+    win = gui
+    first, second = _ids(win)[:2]
+    win.activateWindow()
+    win.table.setFocus()
+    _click_row(win, 0, PaperTableModel.COL_TITLE)
+    settle(win)
+    _click_row(win, 1, PaperTableModel.COL_CHECK)
+    assert win.table.currentIndex().row() == 0 and win.detail.paper_id == first
+    assert win.checked == {second}
+    win.table.setFocus()
+    win.windowHandle().requestActivate()
+    QtWidgets.QApplication.processEvents()
+    assert win.table.hasFocus()
+    QtTest.QTest.keyClick(win.table, QtCore.Qt.Key_A, QtCore.Qt.ControlModifier)
+    assert win.checked == set(_ids(win))
+    QtTest.QTest.keyClick(win.table, QtCore.Qt.Key_Escape)
+    assert not win.checked
+    opened = []
+    monkeypatch.setattr(win, "open_pdf", lambda pid, *args: opened.append(pid))
+    index = win.model.index(1, PaperTableModel.COL_TITLE)
+    win._activate_paper(index)
+    assert opened == [second]
+    win._paper_menu(win.table.visualRect(index).center())
+    popup = win.table.findChildren(QtWidgets.QMenu)[-1]
+    next(a for a in popup.actions() if a.text() == "勾选此篇").trigger()
+    popup.close()
+    assert win.checked == {second} and win.detail.paper_id == first
+
+
+def test_workspace_draft_save_and_refresh_keeps_editor(answers, gui, client):
+    answers.confirm.append(True)
+    win = gui
+    win.activateWindow()
+    pid = _ids(win)[0]
+    win.select_paper(pid)
+    settle(win)
+    pane = win.detail
+    pane.tabs.setCurrentIndex(1)
+    pane.f_notes.setFocus()
+    win.windowHandle().requestActivate()
+    QtWidgets.QApplication.processEvents()
+    assert pane.f_notes.hasFocus()
+    pane.f_notes.setPlainText("改过的阅读笔记")
+    assert "未保存" in pane.draft_status.text()
+    QtTest.QTest.keyClick(pane.f_notes, QtCore.Qt.Key_S, QtCore.Qt.ControlModifier)
+    settle(win)
+    assert client.get(paths.PAPER.format(pid)).json()["notes"] == "改过的阅读笔记"
+    assert pane.tabs.currentIndex() == 1 and pane.draft_status.text() == ""
+
+
+def test_search_uses_new_checkbox_scope(gui):
+    win = gui
+    win.select_all(True)
+    win.search.setText("Electrochemical")
+    win.do_search()
+    assert not win.checked and win._last_checked_id is None
+    settle(win)
+    assert len(win._rows) == 1
+    win.select_all(True)
+    assert win.checked == {win._rows[0]["id"]}
 
 
 def test_the_detail_buttons_talk_to_the_right_endpoints(gui, monkeypatch, toasts):
@@ -598,13 +798,13 @@ def test_the_detail_buttons_talk_to_the_right_endpoints(gui, monkeypatch, toasts
     def post(path, body=None, **params):
         posted.append((path, body))
         table = {
-            f"/api/enrich/{pid}": {"updated": ["doi"], "unchanged": ["title"]},
-            f"/api/enrich/smart/{pid}": {"elsevier": {"hit": True, "filled": ["doi"]},
+            f"/api/v1/enrich/{pid}": {"updated": ["doi"], "unchanged": ["title"]},
+            f"/api/v1/enrich/smart/{pid}": {"elsevier": {"hit": True, "filled": ["doi"]},
                                          "deepseek": {"error": "未配置"}, "remaining": ["pages"]},
-            f"/api/convert/{pid}": {"task_id": "t-1", "status": "queued"},
-            f"/api/ai/{pid}/summarize": {"content": "这是摘要。", "model": "deepseek-chat"},
-            f"/api/ai/{pid}/tags": {"tags": ["激波", "边界层"]},
-            f"/api/ai/{pid}/ask": {"content": "这是回答。", "snippets": ["引用片段一"], "model": "deepseek-chat"},
+            f"/api/v1/convert/{pid}": {"task_id": "t-1", "status": "queued"},
+            f"/api/v1/ai/{pid}/summarize": {"content": "这是摘要。", "model": "deepseek-chat"},
+            f"/api/v1/ai/{pid}/tags": {"tags": ["激波", "边界层"]},
+            f"/api/v1/ai/{pid}/ask": {"content": "这是回答。", "snippets": ["引用片段一"], "model": "deepseek-chat"},
         }
         if path in table:
             return table[path]
@@ -622,12 +822,12 @@ def test_the_detail_buttons_talk_to_the_right_endpoints(gui, monkeypatch, toasts
 
     d.enrich()
     settle(win)
-    assert posted[-1] == (f"/api/enrich/{pid}", None)
+    assert posted[-1] == (f"/api/v1/enrich/{pid}", None)
     assert toasts[-1] == ('补全结果: {"updated":["doi"],"unchanged":["title"]}', False)
 
     d.smart_enrich()
     settle(win)
-    assert posted[-1] == (f"/api/enrich/smart/{pid}", None)
+    assert posted[-1] == (f"/api/v1/enrich/smart/{pid}", None)
     assert toasts[-1] == ("智能补齐: Elsevier命中:doi | DeepSeek:未配置 | 仍缺:pages", False)
 
     d.show_citation("bibtex")
@@ -640,7 +840,7 @@ def test_the_detail_buttons_talk_to_the_right_endpoints(gui, monkeypatch, toasts
 
     d.run_ai("summarize")
     settle(win)
-    assert posted[-1] == (f"/api/ai/{pid}/summarize", None)
+    assert posted[-1] == (f"/api/v1/ai/{pid}/summarize", None)
     assert d.ai_result.text() == "这是摘要。" and d.ai_result.isVisible()
     assert toasts[-1] == ("AI 完成(模型 deepseek-chat,已记账)", False)
 
@@ -649,7 +849,7 @@ def test_the_detail_buttons_talk_to_the_right_endpoints(gui, monkeypatch, toasts
     d.ai_question.setText("研究方法是什么")
     d.ask()
     settle(win)
-    assert posted[-1] == (f"/api/ai/{pid}/ask", {"question": "研究方法是什么"})
+    assert posted[-1] == (f"/api/v1/ai/{pid}/ask", {"question": "研究方法是什么"})
     assert d.ai_result.text() == "这是回答。\n\n引用片段(本地检索自本文):\n· 引用片段一"
 
     d.suggest_tags()
@@ -659,12 +859,12 @@ def test_the_detail_buttons_talk_to_the_right_endpoints(gui, monkeypatch, toasts
     _button(d, "+边界层")
     offer.click()
     settle(win)
-    assert posted[-1] == (f"/api/papers/{pid}/tags", {"name": "激波"}) and not offer.isEnabled()
-    assert "激波" in real_get(f"/api/papers/{pid}")["tags"]
+    assert posted[-1] == (f"/api/v1/papers/{pid}/tags", {"name": "激波"}) and not offer.isEnabled()
+    assert "激波" in real_get(f"/api/v1/papers/{pid}")["tags"]
 
     d.show_similar()
     settle(win)
-    assert got == [(f"/api/papers/{pid}/similar", {"top": 5})]
+    assert got == [(f"/api/v1/papers/{pid}/similar", {"top": 5})]
     assert d.ai_result.text() == "Top 1 相似文献   tfidf"
     shot(win, "05-detail-ai")
     _button(d, "另一篇文献").click()                     # a similar paper is one click away
@@ -702,7 +902,7 @@ def test_open_pdf_uses_the_builtin_reader_or_the_system_by_the_switch(gui, clien
     win = gui
     pdf = tmp_path / "reader_test.pdf"
     pdf.write_bytes(_make_pdf())
-    r = client.post("/api/import/pdf", files=[("files", ("2019_Reader_test.pdf", pdf.read_bytes(), "application/pdf"))],
+    r = client.post("/api/v1/import/pdf", files=[("files", ("2019_Reader_test.pdf", pdf.read_bytes(), "application/pdf"))],
                     params={"enrich": "false"})
     assert r.status_code == 200 and r.json()["results"][0]["status"] == "imported", r.text
     pid = r.json()["results"][0]["paper_id"]
@@ -731,10 +931,10 @@ def test_open_pdf_uses_the_builtin_reader_or_the_system_by_the_switch(gui, clien
     reader.close()
 
     assert win.api.setting("app.pdf_reader") == "builtin"        # the switch, read at every click
-    client.post("/api/settings", json={"values": {"app.pdf_reader": "system"}})
+    client.post("/api/v1/settings", json={"values": {"app.pdf_reader": "system"}})
     win.open_pdf(pid)
     settle(win)
-    assert opened == [f"/api/papers/{pid}/pdf"] and not reader.isVisible()
+    assert opened == [f"/api/v1/papers/{pid}/pdf"] and not reader.isVisible()
 
 
 # ================================================================ import
@@ -750,7 +950,7 @@ def test_import_pdf_uses_the_system_file_dialog_and_offers_to_convert(gui, clien
     monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileNames",
                         staticmethod(lambda *a, **k: (asked.append(a[1]) or [str(pdf)], "")))
     answers.confirm += [False]                           # 不立即转 MD
-    _button(win, "导入PDF").click()
+    _action(win, "导入PDF").trigger()
     settle(win)
     assert asked == ["选择要导入的 PDF"] and win.model.rowCount() == 4
     assert toasts[-1][0].startswith("PDF 导入:成功 1,重复跳过 0")
@@ -783,7 +983,7 @@ def test_import_folder_accepts_a_typed_path_and_the_browse_button(gui, client, m
         assert edit.text() == str(root.parent)           # what the picker returned is in the box
         return QtWidgets.QDialog.DialogCode.Accepted
     monkeypatch.setattr(QtWidgets.QDialog, "exec", typed)
-    _button(win, "导入目录…").click()
+    _action(win, "导入目录…").trigger()
     settle(win)
     assert picked == [True] and win.model.rowCount() == 4
     assert toasts[-1][0].startswith("导入完成: 1 篇; 新文件") and toasts[-1][1] is False
@@ -794,7 +994,7 @@ def test_cancelling_the_import_dialog_does_nothing(gui, monkeypatch, toasts):
     win = gui
     monkeypatch.setattr(QtWidgets.QDialog, "exec",
                         lambda self: QtWidgets.QDialog.DialogCode.Rejected)   # cancelled: nothing happens
-    _button(win, "导入目录…").click()
+    _action(win, "导入目录…").trigger()
     settle(win)
     assert toasts == [] and win.store.get("lh.import.root") is None and win.model.rowCount() == 3
 
@@ -810,7 +1010,7 @@ def test_the_settings_window_applies_and_keeps_drafts_on_failure(gui, client, an
     assert isinstance(sw, SettingsWindow) and sw.isVisible()
     names = [g["name"] for g in sw.draft.groups]
     assert names == ["多源下载 · 来源", "多源下载 · Sci-Hub", "多源下载 · 代理与 VPN", "浏览器下载 (CDP)",
-                     "AI 助手", "在线服务", "导入与启动", "界面"]      # every group of the settings registry
+                     "AI 助手", "AI 工具", "在线服务", "导入与启动", "界面"]      # every group of the settings registry
     assert sw.nav.count() == len(names) and sw.group == names[0]
     assert len(sw.rows) == len(sw.draft.groups[0]["switches"])
     assert not sw.b_apply.isEnabled() and not sw.dirty.isVisible() and not sw.b_save.isEnabled()
@@ -821,13 +1021,14 @@ def test_the_settings_window_applies_and_keeps_drafts_on_failure(gui, client, an
     assert not sw.isVisible()
     win.open_settings("界面")
     settle(win)
-    assert win._settings_win is sw and sw.group == "界面" and set(sw.rows) == {"app.ui", "app.pdf_reader"}
-    row = sw.rows["app.ui"]
-    assert row.control.currentData() == "app" and m.cfg.get("app.ui") == "app"
+    assert win._settings_win is sw and sw.group == "界面" and set(sw.rows) == {"app.pdf_reader"}
+    row = sw.rows["app.pdf_reader"]
+    assert row.control.currentData() == "builtin" and m.cfg.get("app.pdf_reader") == "builtin"
     texts = [l.text() for l in row.findChildren(QtWidgets.QLabel)]
-    assert "需重启" in texts and "用户 2026-12-07 决定" in texts          # 来历 / 需重启 tags, as on the page
-    assert any(t.startswith("默认 ") and "app 窗口" in t for t in texts)  # 「默认 …」computed from default
-    assert not sw.rows["app.pdf_reader"].tag_pending.isVisible()
+    assert "默认 <b>app 内置阅读器(翻页、缩放)</b>" in texts
+    assert "原有行为" in texts
+    assert not any("builtin" in t for t in texts)
+    assert not row.tag_pending.isVisible()
 
     cdp_row = names.index("浏览器下载 (CDP)")
     sw.nav.setCurrentRow(cdp_row)                        # left list → right content only
@@ -873,7 +1074,7 @@ def test_the_settings_window_applies_and_keeps_drafts_on_failure(gui, client, an
     assert sw.isVisible()
     sw.st_close(True)
     assert not sw.isVisible()
-    client.post("/api/settings/reset", json={"keys": [key]})     # leave the temporary config as it was
+    client.post("/api/v1/settings/reset", json={"keys": [key]})     # leave the temporary config as it was
 
 
 def test_while_the_settings_window_is_open_a_click_outside_cancels_and_then_the_mouse_comes_back(gui, client):
@@ -958,7 +1159,7 @@ def test_the_ask_dialog_submits_only_what_was_touched(gui, client, monkeypatch):
     assert win.api.setting(first["key"]) == (not first["base"])   # saved on 开始
     assert dlg.result == {"chain": "cdp", "fallback": False}
     dlg.deleteLater()
-    client.post("/api/settings", json={"values": {first["key"]: before}})
+    client.post("/api/v1/settings", json={"values": {first["key"]: before}})
 
 
 def test_cancelling_the_ask_dialog_saves_nothing(gui, monkeypatch):
@@ -999,7 +1200,7 @@ class FakeApi:
             return list(self.papers)
         if path == paths.ACQUIRE_CHAINS:
             return {"chains": self.chains, "default_chain": "multisource", "fallback": True, "errors": []}
-        if path.startswith("/api/batch-progress/") or path == paths.CDP_PROGRESS.format(12):
+        if path.startswith("/api/v1/batch-progress/") or path == paths.CDP_PROGRESS.format(12):
             assert self.steps, f"no progress step left for {path}"
             return self.steps.pop(0)
         if path == paths.STATS:
@@ -1021,12 +1222,9 @@ class FakeApi:
             return {"batch_id": 11, "total": len(ids)}
         if path == paths.CDP_BATCH:
             return {"batch_id": 12, "eligible": eligible, "rejected": rejected}
-        if path.startswith("/api/acquire/batch/") or path.startswith("/api/cdp/batch/"):
+        if path.startswith("/api/v1/acquire/batch/") or path.startswith("/api/v1/cdp/batch/"):
             return {}
         raise AssertionError(f"unexpected POST {path}")
-
-    def version(self):
-        return "ui-1"
 
     def delete(self, path, **params):
         self.calls.append(("DELETE", path, dict(params)))
@@ -1072,8 +1270,8 @@ def test_acquires_run_the_chosen_chain_then_fall_back_to_the_next_one(gui, monke
     assert "将对 2 篇获取全文,依次尝试:「多源下载」 → 「浏览器下载 (CDP)」。继续?" in answers.confirm_log
     assert [b["chain"] for b in _posts(fake, paths.ACQUIRE_BATCH)] == ["multisource"]   # the chosen chain only
     assert [b["paper_ids"] for b in _posts(fake, paths.ACQUIRE_BATCH)] == [[1, 2]]
-    assert _posts(fake, paths.CDP_BATCH) == [{"paper_ids": [2], "ui": win.ui_build}]     # only what it missed
-    assert ("GET", paths.CDP_PROGRESS.format(12), {"ui": win.ui_build}) in fake.calls
+    assert _posts(fake, paths.CDP_BATCH) == [{"paper_ids": [2]}]     # only what it missed
+    assert ("GET", paths.CDP_PROGRESS.format(12), {}) in fake.calls
     assert seen[0] == (1, 2, {"1": "downloaded", "2": "fetching"}, 2, {"1": "openalex"}) # progress, chunk by chunk
     assert toasts[-1] == ("获取全文完成:成功 2 / 2 篇(OpenAlex 1 / 出版商网站 1)", False)
     assert not win.progress.isVisible() and not win.cdp_panel.isVisible()
@@ -1099,7 +1297,7 @@ def test_the_summary_names_what_was_never_tried_and_why(gui, monkeypatch, answer
     answers.confirm += [True]
     win.acquire.start([1, 9])
     settle(win)
-    assert _posts(fake, paths.CDP_BATCH) == [{"paper_ids": [9], "ui": win.ui_build}]
+    assert _posts(fake, paths.CDP_BATCH) == [{"paper_ids": [9]}]
     assert toasts[-1] == ("获取全文完成:成功 1 / 2 篇(Sci-Hub 1);未获取 1 篇,其中 1 篇没有尝试:没有 DOI", True)
     assert not win.cdp_panel.isVisible()                 # nothing qualified for CDP: no panel was opened
 
@@ -1178,7 +1376,8 @@ def test_the_stop_button_cancels_the_batch(gui, monkeypatch, answers, toasts):
             entered.set()
             assert gate.wait(10)                         # the first poll waits until the user has pressed 停止
             return {"batch_id": 11, "state": "running", "done": 0, "total": 2, "items": {"1": "fetching", "2": "queued"}}
-        return {"batch_id": 11, "state": "done", "done": 1, "total": 2,
+        return {"batch_id": 11, "state": "done", "done": 2, "total": 2,
+                "cancelled": True, "unstarted": 1,
                 "items": {"1": "downloaded", "2": "cancelled"}, "sources": {"1": "openalex"}}
     fake.on_get = lambda path, params: (progress(path, params) if path == paths.BATCH_PROGRESS.format(11) else _MISS)
     monkeypatch.setattr(win, "api", fake)
@@ -1194,6 +1393,7 @@ def test_the_stop_button_cancels_the_batch(gui, monkeypatch, answers, toasts):
     gate.set()
     settle(win)
     assert toasts[-2] == ("已请求停止:当前这篇处理后结束", False)
+    assert toasts[-1] == ("获取已停止，成功 1 / 2 篇，当前链路有 1 篇未开始", True)
     assert not win.progress.isVisible() and not win.progress.b_stop.isVisible()
     assert "停止" in answers.confirm_log[-1]
 
@@ -1338,7 +1538,7 @@ def test_the_cdp_panel_shows_the_current_paper_and_offers_the_backend_s_actions(
 def test_the_whole_cdp_batch_from_the_toolbar_button(gui, monkeypatch, answers, toasts):
     win = gui
     fake = FakeApi(CHAINS, NO_PDF, [
-        {**RUNNING, "total": 1, "ui_stale": True},
+        {**RUNNING, "total": 1},
         {**CDP_DONE, "skipped": [{"paper_id": 7}], "unsupported_seen": {"example.com": "10.1/y"}},
     ])
     monkeypatch.setattr(win, "api", fake)
@@ -1346,29 +1546,25 @@ def test_the_whole_cdp_batch_from_the_toolbar_button(gui, monkeypatch, answers, 
     win.acquire.start_cdp([2, 9])
     settle(win)
     assert "CDP 批量下载 2 篇?" in answers.confirm_log[-1]
-    assert _posts(fake, paths.CDP_BATCH) == [{"paper_ids": [2, 9], "ui": win.ui_build}]
+    assert _posts(fake, paths.CDP_BATCH) == [{"paper_ids": [2, 9]}]
     assert toasts[0] == ("1 篇不符合条件(非文献类/已有PDF/无DOI),已跳过", False)
     assert toasts[-1] == ("CDP 批量完成: 下载 1 篇 / 共 1 篇;跳过 1 篇(已归入「不可获取-无权限/需付费」);"
                           "未收录出版商 1 家: example.com(含 DOI 示例的完整清单已写入 "
                           "data/unsupported_publishers.md,可让 AI 按清单逐个开发下载器)", True)
-    assert win.banner.isVisible() and "重新启动 app" in win.banner.text()   # the service said the window is old
     assert not win.cdp_panel.isVisible() and not win.cdp_panel.chip.isVisible()
-    win.show_stale_banner()
-    assert win.banner.text().count("请关闭") == 1        # said once, not stacked
 
 
-def test_a_stale_window_is_told_to_restart_not_to_press_ctrl_f5(gui, monkeypatch, answers, toasts):
+def test_a_409_from_the_service_is_shown_as_it_says(gui, monkeypatch, answers, toasts):
     win = gui
     def refuse(path, body=None, **_):
-        raise ApiError("前端页面已过期(旧版 JS),无法弹出确认面板。请按 Ctrl+F5 刷新页面后重跑。", 409)
+        raise ApiError("上一个 CDP 批次仍在收尾,请稍候几秒重试", 409, code="conflict")
     fake = FakeApi(CHAINS, NO_PDF, [])
     monkeypatch.setattr(fake, "post", refuse)
     monkeypatch.setattr(win, "api", fake)
     answers.confirm += [True]
     win.acquire.start_cdp([2])
     settle(win)
-    assert "Ctrl+F5" in toasts[-1][0] and toasts[-1][1]      # the service's own words are shown…
-    assert win.banner.isVisible() and "重新启动 app" in win.banner.text()   # …plus what to do in the app
+    assert "CDP 批量启动失败: 上一个 CDP 批次仍在收尾" in toasts[-1][0] and toasts[-1][1]
 
 
 def test_cancelling_the_cdp_button_starts_nothing(gui, monkeypatch, answers):
@@ -1493,7 +1689,7 @@ def test_scopus_results_can_be_ticked_chosen_and_imported(gui, client, monkeypat
     """Scopus itself needs a key: the search and the import are answered by a recorder here,
     so the whole 搜 → 勾选 → 选分组 → 入库 path runs without touching Elsevier."""
     win = gui
-    g = client.post("/api/groups", json={"name": "目标分组", "kind": "manual"}).json()
+    g = client.post("/api/v1/groups", json={"name": "目标分组", "kind": "manual"}).json()
     entry = {"title": "A survey of surveys", "doi": "10.1/survey", "year": "2024", "journal": "Surveys", "citedby": 3}
     calls = []
 
@@ -1538,7 +1734,7 @@ def test_review_decisions_are_saved_with_manual_provenance(gui, client, answers,
     win.open_review()
     settle(win)
     rv = win._dialogs["review"]
-    queue = client.get("/api/review/queue?max_conf=0.75&limit=100").json()
+    queue = client.get("/api/v1/review/queue?max_conf=0.75&limit=100").json()
     assert queue["count"] >= 1
     item = queue["items"][0]
     pid, weak = item["paper_id"], item["weak_fields"][0]["field"]
@@ -1555,10 +1751,10 @@ def test_review_decisions_are_saved_with_manual_provenance(gui, client, answers,
     shot(rv, "17-review-decision")
     save.click()
     settle(win)
-    after = client.get("/api/review/queue?max_conf=0.75&limit=100").json()
+    after = client.get("/api/v1/review/queue?max_conf=0.75&limit=100").json()
     me = next((it for it in after["items"] if it["paper_id"] == pid), None)
     assert me is None or weak not in [w["field"] for w in me["weak_fields"]]
-    paper = client.get(f"/api/papers/{pid}").json()
+    paper = client.get(f"/api/v1/papers/{pid}").json()
     assert {p["field"]: p["source"] for p in paper["provenance"]}[weak] == "manual"
     assert frame.isVisible() is False
 
@@ -1568,7 +1764,7 @@ def test_review_edit_asks_for_the_new_value_and_cancelling_keeps_the_decision(gu
     win.open_review()
     settle(win)
     rv = win._dialogs["review"]
-    item = client.get("/api/review/queue?max_conf=0.75&limit=100").json()["items"][0]
+    item = client.get("/api/v1/review/queue?max_conf=0.75&limit=100").json()["items"][0]
     pid = item["paper_id"]
     before = len(answers.prompt_log)
     _button(rv._save_buttons[pid].parentWidget(), "✎修改").click()
@@ -1581,7 +1777,7 @@ def test_review_edit_asks_for_the_new_value_and_cancelling_keeps_the_decision(gu
     assert rv.decisions[pid] == {field: {"action": "edit", "value": "改过的值"}}
     rv._save_buttons[pid].click()
     settle(win)
-    assert "改过的值" in json.dumps(client.get(f"/api/papers/{pid}").json()[field], ensure_ascii=False)
+    assert "改过的值" in json.dumps(client.get(f"/api/v1/papers/{pid}").json()[field], ensure_ascii=False)
 
 
 def test_review_batch_buttons_ask_first_and_report_what_came_back(gui, client, monkeypatch, answers, toasts):
@@ -1743,9 +1939,21 @@ def test_closing_with_a_task_running_asks_first(gui, monkeypatch, answers):
         assert not win.isVisible()
 
 
+def test_background_close_preserves_workers_and_window_can_be_restored(gui, monkeypatch):
+    win = gui
+    with monkeypatch.context() as busy:
+        busy.setattr(win, "_close_with_tasks", lambda names: "background")
+        busy.setattr(win.tasks, "running", lambda: ["获取全文"])
+        win.close()
+    assert not win.isVisible()
+    assert not win.closing and not win.shutdown_sent
+    win._restore_from_tray()
+    assert win.isVisible()
+
+
 def test_closing_our_own_service_also_counts_the_browsers_batches_and_sends_the_shutdown_request(gui, monkeypatch,
                                                                                                  answers):
-    """owning the service: close = POST /api/shutdown. The real endpoint would os._exit the test
+    """owning the service: close = POST /api/v1/shutdown. The real endpoint would os._exit the test
     process - so the call is intercepted here and only checked."""
     win = gui
     sent = []
@@ -1790,10 +1998,21 @@ def test_a_failed_shutdown_still_stops_the_page(gui, monkeypatch, answers):
     def cut(*_a, **_k):
         raise ApiError("RemoteProtocolError: 服务器断开", None)   # what httpx raises when the server exits mid-answer
     monkeypatch.setattr(win.api, "post", cut)
+    monkeypatch.setattr(win.api, "get", cut)
     answers.confirm += [True]
     win.shutdown_service()
     settle(win)
     assert win._stopping and "服务已停止" in "".join(l.text() for l in win.centralWidget().findChildren(QtWidgets.QLabel))
+
+
+def test_rejected_shutdown_keeps_the_window_online(gui, monkeypatch, answers, toasts):
+    def deny(*_a, **_k):
+        raise ApiError("拒绝关闭", 403)
+    monkeypatch.setattr(gui.api, "post", deny)
+    answers.confirm += [True]
+    gui.shutdown_service()
+    settle(gui)
+    assert not gui._stopping and gui.centralWidget().isVisible()
 
 
 # ================================================================ the real entry functions
@@ -1870,22 +2089,25 @@ def test_the_real_entry_opens_the_window_and_returns_when_it_closes(gui, monkeyp
     look, made = _forget_look(app), []
     transport = SyncAsgi(m.app)
 
-    def build(base, owns_service=False):        # run_app asks for a window that owns the service;
-        made.append((base, owns_service))      # this one runs on the test transport instead of HTTP
+    from lithub.core.bootstrap import current_context
+    tok = current_context().owner.token("desktop_owner")
+
+    def build(base, owns_service=False, token=None, root=None):   # run_app asks for a window that owns the service;
+        made.append((base, owns_service, token))        # this one runs on the test transport instead of HTTP
         win = MainWindow(base, owns_service=False, transport=transport,
-                         store=store_mod.MemoryKV(), poll_interval=0.01)
+                         store=store_mod.MemoryKV(), poll_interval=0.01, token=token)
         made.append(win)
         return win
     monkeypatch.setattr(main_window_module, "MainWindow", build)   # run_app imports it from there
     monkeypatch.setattr(MainWindow, "show", _show_then_close_when_idle(time.time() + 20))
     try:
-        result = gui.run_app("http://testserver", owns_service=True)
+        result = gui.run_app("http://testserver", owns_service=True, token=tok)
         looked = (app.styleSheet() == theme.STYLE,                    # the page's palette, applied once here
                   QtGui.QGuiApplication.highDpiScaleFactorRoundingPolicy()
                   == QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
         win = made[1]
-        assert made[0] == ("http://testserver", True) and result == (0, False)
-        assert win.ui_build and win.conn.text().startswith("● 已连接")      # it talked to the service
+        assert made[0] == ("http://testserver", True, tok) and result == (0, False)
+        assert win.conn.text().startswith("● 已连接")                       # it talked to the service
         assert not win.isVisible() and all(looked), looked
     finally:
         _restore_look(app, look)
@@ -1897,7 +2119,7 @@ def test_app_mode_start_up_serves_in_a_thread_and_opens_the_window(gui, tmp_path
     throw-away data folder, a REAL uvicorn server on a free loopback port (started in a background
     thread by lithub.desktop itself), the real gui.run_app, a real window talking to that server
     over HTTP - and closing the window ends main() cleanly, port released.
-    POST /api/shutdown is never called in here: it would end the pytest process, and sweep every
+    POST /api/v1/shutdown is never called in here: it would end the pytest process, and sweep every
     dedicated Chrome window on the machine."""
     import socket
     from lithub import config, desktop
@@ -1915,10 +2137,10 @@ def test_app_mode_start_up_serves_in_a_thread_and_opens_the_window(gui, tmp_path
     app = QtWidgets.QApplication.instance()
     look, made = _forget_look(app), []
 
-    def build(url, owns_service=False):
+    def build(url, owns_service=False, token=None, root=None):
         made.append((url, owns_service))
-        win = MainWindow(url, owns_service=False,     # on purpose: owning it means POST /api/shutdown
-                         store=store_mod.MemoryKV(), poll_interval=0.01)
+        win = MainWindow(url, owns_service=False,     # on purpose: owning it means POST /api/v1/shutdown
+                         store=store_mod.MemoryKV(), poll_interval=0.01, token=token)
         made.append(win)
         return win
     monkeypatch.setattr(main_window_module, "MainWindow", build)   # run_app imports it from there
@@ -1928,7 +2150,7 @@ def test_app_mode_start_up_serves_in_a_thread_and_opens_the_window(gui, tmp_path
         themed = app.styleSheet() == theme.STYLE
         win = made[1]
         assert made[0] == (base, True) and code == 0 and themed
-        assert win.ui_build and win.conn.text() == f"● 已连接 {base}" and win.stat_chip.text() != "…"
+        assert win.conn.text() == f"● 已连接 {base}" and win.stat_chip.text() != "…"
         assert not _port_open(port)                        # the server thread lithub.desktop started is gone
         assert (root / "data" / "library.db").is_file()   # bootstrap() made the (empty) database here
     finally:
@@ -1942,6 +2164,7 @@ def test_the_columns_fill_the_list_to_the_pixel_at_any_width(gui):
     150 %: the splitter's last layout pass narrowed the viewport after the table's resize event had
     been delivered, the columns kept the old width and a scroll bar appeared.)"""
     table = gui.table
+    table.set_compact(True)
     app = QtWidgets.QApplication.instance()
 
     def fits():

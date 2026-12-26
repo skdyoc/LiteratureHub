@@ -1,4 +1,4 @@
-"""左栏:全部文献 / 按年份 / 标签 / 分组 / 无PDF / 无MD / 任务(与页面的 ``#sidebar`` 相同)。"""
+"""左栏:全部文献 / 按年份 / 标签 / 分组 / 无PDF / 无MD / 任务。"""
 from __future__ import annotations
 
 from typing import Any
@@ -7,6 +7,10 @@ from PySide6 import QtCore, QtWidgets
 
 from ..logic import filters
 from . import theme
+from .icons import icon
+
+
+_INK = "#add3dc"
 
 
 class Sidebar(QtWidgets.QWidget):
@@ -19,46 +23,87 @@ class Sidebar(QtWidgets.QWidget):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setMinimumWidth(170)
+        self.setObjectName("sidebar")
+        self.setMinimumWidth(206)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         body = QtWidgets.QWidget()
+        body.setObjectName("sidebar-body")
+        body.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground)
         lay = QtWidgets.QVBoxLayout(body)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(2)
+        lay.setContentsMargins(12, 18, 12, 12)
+        lay.setSpacing(4)
         self._nav: list[tuple[str, Any, QtWidgets.QToolButton]] = []
         self._group_buttons: dict[int, QtWidgets.QToolButton] = {}
 
-        self.btn_all, self.c_all = self._nav_row(lay, "📚 全部文献", "all", None)
-        self._section(lay, "🗓 按年份")
+        lay.addWidget(theme.label("文献库", "group-title"))
+        self.btn_all, self.c_all = self._nav_row(lay, "全部文献", "all", None)
+        self.btn_all.setChecked(True)
+        self._nav_row(lay, "最近阅读", "recent", None)
+        self.btn_nopdf, self.c_nopdf = self._nav_row(lay, "待获取全文", "nopdf", None)
+        self.btn_nomd, self.c_nomd = self._nav_row(lay, "无 MD", "nomd", None)
+        self.top_actions = QtWidgets.QVBoxLayout()
+        lay.addLayout(self.top_actions)
+        advanced = QtWidgets.QWidget()
+        advanced_layout = QtWidgets.QVBoxLayout(advanced)
+        advanced_layout.setContentsMargins(0, 0, 0, 0)
+        toggle = theme.nav_button("更多筛选  ＋", "按年份或标签筛选，查看任务与连接器状态")
+        toggle.setIcon(icon("filter", _INK))
+        toggle.setCheckable(True)
+        toggle.toggled.connect(advanced.setVisible)
+        toggle.toggled.connect(lambda on: toggle.setText("收起筛选  −" if on else "更多筛选  ＋"))
+        advanced.hide()
+        self._section(advanced_layout, "按年份")
         self.box_years = QtWidgets.QVBoxLayout()
-        lay.addLayout(self.box_years)
-        self._section(lay, "🏷 标签")
+        advanced_layout.addLayout(self.box_years)
+        self._section(advanced_layout, "标签")
         self.box_tags = QtWidgets.QVBoxLayout()
-        lay.addLayout(self.box_tags)
+        advanced_layout.addLayout(self.box_tags)
 
+        lay.addSpacing(12)
         head = QtWidgets.QHBoxLayout()
-        head.addWidget(theme.label("🗂 分组", "group-title"))
+        head.setSpacing(3)
+        head.addWidget(theme.label("我的分组", "group-title"))
         head.addStretch(1)
-        head.addWidget(theme.tool_button("＋", "新建手动分组", lambda: self.new_group.emit()))
-        head.addWidget(theme.tool_button("⚡", "新建智能分组(按年份/期刊/标签/有无PDF/MD 实时过滤)",
-                                         lambda: self.new_smart_group.emit()))
+        for shape, tip, signal in (("plus", "新建手动分组", self.new_group),
+                                   ("spark", "新建智能分组", self.new_smart_group)):
+            button = theme.tool_button("", tip, signal.emit)
+            button.setIcon(icon(shape, _INK))
+            button.setAccessibleName(tip)
+            head.addWidget(button)
         lay.addLayout(head)
         self.box_groups = QtWidgets.QVBoxLayout()
         lay.addLayout(self.box_groups)
 
-        self.btn_nopdf, self.c_nopdf = self._nav_row(lay, "🚫 无PDF", "nopdf", None)
-        self.btn_nomd, self.c_nomd = self._nav_row(lay, "🚫 无MD", "nomd", None)
-        self._section(lay, "⚙ 任务/连接器状态")
+        lay.addWidget(toggle)
+        lay.addWidget(advanced)
+        self._section(advanced_layout, "任务与连接器状态")
         self.jobs = theme.label("…", "hint", wrap=True)
-        lay.addWidget(self.jobs)
+        advanced_layout.addWidget(self.jobs)
         lay.addStretch(1)
-
         scroll.setWidget(body)
-        outer.addWidget(scroll)
+        outer.addWidget(scroll, 1)
+        tools = QtWidgets.QFrame()
+        tools.setObjectName("sidebar-tools")
+        self.bottom_actions = QtWidgets.QVBoxLayout(tools)
+        self.bottom_actions.setContentsMargins(12, 10, 12, 12)
+        self.bottom_actions.setSpacing(2)
+        outer.addWidget(tools)
+
+    def add_action(self, caption: str, slot, top: bool = False) -> None:
+        box = self.top_actions if top else self.bottom_actions
+        button = theme.nav_button(caption, slot=slot)
+        shape = {"在线搜索(Elsevier)": "search", "知识库问答": "chat",
+                 "设置": "settings", "任务中心": "tasks"}.get(caption, "folder")
+        button.setIcon(icon(shape, _INK))
+        button.setIconSize(QtCore.QSize(18, 18))
+        box.addWidget(button)
 
     # ---- building blocks ---------------------------------------------------
     def _section(self, lay, text: str) -> None:
@@ -70,8 +115,12 @@ class Sidebar(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         btn = theme.nav_button(text, tip)
+        shape = {"all": "library", "recent": "clock", "nopdf": "download", "nomd": "file"}.get(kind)
+        if shape:
+            btn.setIcon(icon(shape, _INK))
+            btn.setIconSize(QtCore.QSize(18, 18))
         btn.setCheckable(True)
-        btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+        btn.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
         btn.clicked.connect(lambda *_: self._go(kind, key))
         count = theme.label("", "hint")
         count.setMinimumWidth(24)
@@ -83,7 +132,8 @@ class Sidebar(QtWidgets.QWidget):
         return btn, count
 
     def _go(self, kind: str, key) -> None:
-        make = {"year": lambda: filters.for_year(int(key)),
+        make = {"recent": lambda: filters.Filter(group="recent"),
+                "year": lambda: filters.for_year(int(key)),
                 "tag": lambda: filters.for_tag(str(key)),
                 "nopdf": lambda: filters.Filter(group="nopdf", nopdf=True),
                 "nomd": lambda: filters.Filter(group="nomd", nomd=True)}
@@ -96,6 +146,8 @@ class Sidebar(QtWidgets.QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+            elif item.layout() is not None:
+                Sidebar._clear(item.layout())
 
     # ---- data in -----------------------------------------------------------
     def set_stats(self, stats: dict) -> None:
@@ -126,18 +178,22 @@ class Sidebar(QtWidgets.QWidget):
             h = QtWidgets.QHBoxLayout(row)
             h.setContentsMargins(0, 0, 0, 0)
             h.setSpacing(3)
-            if g.get("kind") == "smart":
-                h.addWidget(theme.tag("智能"))
+            smart = g.get("kind") == "smart"
             name = theme.nav_button(g["name"], g["name"] + (" (智能)" if g.get("kind") == "smart" else ""))
             name.setCheckable(True)
-            name.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed)
+            name.setIcon(icon("spark" if smart else "folder", _INK))
+            name.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
             name.clicked.connect(lambda _checked=False, _g=g: self.group_toggled.emit(_g))
             count = theme.label(str(g.get("count", 0)), "hint")
-            rename = theme.tool_button("✎", "重命名", lambda _g=g: self.rename_group.emit(_g),
-                                       object_name="rowact")
-            delete = theme.tool_button("✕", "删除分组(仅解绑,不删文献)",
-                                       lambda _g=g: self.delete_group.emit(_g), object_name="rowact")
-            for w in (name, count, rename, delete):
+            actions = theme.tool_button("", "分组操作")
+            actions.setAccessibleName(f"{g['name']} 的分组操作")
+            actions.setIcon(icon("more", _INK))
+            menu = QtWidgets.QMenu(actions)
+            menu.addAction("重命名", lambda _checked=False, item=g: self.rename_group.emit(item))
+            menu.addAction("删除分组", lambda _checked=False, item=g: self.delete_group.emit(item))
+            actions.setMenu(menu)
+            actions.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+            for w in (name, count, actions):
                 h.addWidget(w, 1 if w is name else 0)
             self._group_buttons[g["id"]] = name
             self.box_groups.addWidget(row)
@@ -145,7 +201,7 @@ class Sidebar(QtWidgets.QWidget):
 
     def set_jobs(self, jobs: list[dict]) -> None:
         if jobs:
-            self.jobs.setText("\n".join(f"#{j.get('id')} {j.get('kind')} → {j.get('status')}" for j in jobs))
+            self.jobs.setText("\n".join(f"#{j.get('id')} {j.get('task_type', j.get('kind'))} → {j.get('status')}" for j in jobs))
         else:
             self.jobs.setText("暂无任务")
 

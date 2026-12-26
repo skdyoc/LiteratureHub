@@ -1,4 +1,4 @@
-"""页面上的文案与状态 → 文字 / 图标的规则(与 web/app.js 逐条对应)。
+"""界面上的文案与状态 → 文字 / 图标的规则。
 
 状态串是后端给的固定英文(可能是 ``原因码:具体说明`` 的形式),这里只负责翻成给用户看的话;
 一条都不要在这里改写后端给的 ``原因码``——它们在 main.py 与 lithub/acquire 里定义。
@@ -70,6 +70,9 @@ CDP_STATUS_HINT = {
     "cancelled": "⏭ 已结束批次(未处理)",
     "Human_verify": "⏳ 等待你在弹窗里确认",
     "human_verify": "⏳ 等待你在弹窗里确认(超时会只跳过本篇)",
+    "interrupted": "⛔ 任务被中断(worker 失联/租约过期): 现场已保留,需人工检查后显式重试,不会自动重跑",
+    "inspection_required": "🛑 需要人工检查(浏览器/登录态/临时文件已保留): 不会自动重跑",
+    "worker_died": "⛔ worker 异常终止: 现场已保留,不会自动重跑",
     "skipped_by_user": "⏭ 已跳过(人工/已记录判定) — 已归入「不可获取-无权限/需付费」",
     # 纯 HTTP 获取链路(lithub/acquire/)的状态。冒号后面的具体原因由
     # progress_item_line 追加显示,所以这里只写"该怎么办"。
@@ -129,6 +132,10 @@ def progress_item_line(pid: Any, st: Any, sources: dict | None = None) -> tuple[
     st = str(st)
     base = st.split(":")[0]
     hint = CDP_STATUS_HINT.get(base)
+    if base == "site_unreachable":
+        hint = "下载站点连接失败，请检查网络和代理"
+    elif base == "verification_required":
+        hint = "下载站点要求人机验证，当前链路未取得 PDF"
     detail = (st[st.index(":") + 1:].strip()
               if hint and base != "error" and ":" in st else "")
     src = (sources or {}).get(pid) or (sources or {}).get(str(pid))

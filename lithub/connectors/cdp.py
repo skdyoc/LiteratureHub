@@ -944,6 +944,9 @@ class CdpDownloader:
             import requests
             sess = requests.Session()
             sess.trust_env = trust_env
+            if trust_env:
+                from ..proxy_env import startup_proxies
+                sess.proxies.update(startup_proxies(url))
             with sess.get(url, stream=True, timeout=(15, 180),
                           headers={"User-Agent":
                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",

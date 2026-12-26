@@ -1,5 +1,5 @@
 """app 的纯逻辑部分(不依赖 Qt,不开窗口):文案与状态规则、筛选参数、链路顺序与汇总、设置草稿、
-批次轮询、HTTP 客户端的错误文案。这些规则都是页面 ``web/app.js`` 里同名函数的对应物。"""
+批次轮询、HTTP 客户端的错误文案与统一错误体解析。"""
 from __future__ import annotations
 
 import json
@@ -234,9 +234,9 @@ def test_st_same_follows_the_pages_rules():
 def test_the_default_tag_is_computed_from_the_default():
     assert settings_draft.default_text(switch("k", True, True)) == "开"
     assert settings_draft.default_text(switch("k", True, False)) == "关"
-    choice = switch("k", "app", "browser", "choice", choices=[{"value": "app", "label": "app 窗口"},
-                                                               {"value": "browser", "label": "浏览器页面"}])
-    assert settings_draft.default_text(choice) == "浏览器页面"          # the option's label, not its value
+    choice = switch("k", "rect", "circle", "choice", choices=[{"value": "rect", "label": "方形"},
+                                                              {"value": "circle", "label": "圆形"}])
+    assert settings_draft.default_text(choice) == "圆形"                # the option's label, not its value
     assert settings_draft.default_text({**choice, "default": "zzz"}) == "zzz"
     assert settings_draft.default_text(switch("k", 1, 90, "int")) == "90"
     assert settings_draft.default_text(switch("k", 1, 1.5, "float")) == "1.5"
@@ -332,7 +332,7 @@ def test_poll_batch_stops_at_done_and_reports_each_round():
     seen = []
     assert polling.poll_batch(api, 11, on_update=seen.append, interval=0, sleep=_no_sleep) == {"state": "done", "done": 3}
     assert [p["done"] for p in seen] == [1, 2, 3] and len(api.calls) == 3
-    assert api.calls[0] == ("/api/batch-progress/11", {})
+    assert api.calls[0] == ("/api/v1/batch-progress/11", {})
 
 
 def test_poll_batch_gives_up_only_when_the_batch_is_gone():
@@ -350,9 +350,9 @@ def test_poll_until_waits_for_the_final_state_and_keeps_its_parameters():
     seen = []
     final = polling.poll_until(api, "/api/cdp/batch/12/progress",
                                is_final=lambda x: x.get("state") in ("done", "error"),
-                               on_update=seen.append, interval=0, sleep=_no_sleep, params={"ui": "ui-9"})
+                               on_update=seen.append, interval=0, sleep=_no_sleep, params={"since": 5})
     assert final == {"state": "error", "detail": "x"} and len(seen) == 2
-    assert api.calls == [("/api/cdp/batch/12/progress", {"ui": "ui-9"})] * 3     # the build stamp goes every time
+    assert api.calls == [("/api/cdp/batch/12/progress", {"since": 5})] * 3
     assert polling.poll_until(_Api([ApiError("x", None), {"state": "done"}]), "/p", lambda x: x == {"state": "done"},
                               interval=0, sleep=_no_sleep) == {"state": "done"}
 
@@ -423,10 +423,13 @@ def test_timeout_is_the_http_timeout_never_a_query_parameter(monkeypatch):
     client.close()
 
 
-def test_the_client_raises_the_services_detail_with_the_status():
+def test_the_client_raises_the_services_error_envelope_with_the_status():
     def handler(request):
         if request.url.path == "/api/x":
-            return httpx.Response(501, json={"detail": "AI 未配置"})
+            return httpx.Response(501, json={"error": {
+                "code": "not_configured", "message": "AI 未配置", "details": None}})
+        if request.url.path == "/api/legacy":
+            return httpx.Response(400, json={"detail": "legacy detail"})     # old shape tolerated
         if request.url.path == "/api/txt":
             return httpx.Response(418, text="plain words")
         raise httpx.ConnectError("[WinError 10061] 由于目标计算机积极拒绝,无法连接", request=request)
@@ -434,12 +437,31 @@ def test_the_client_raises_the_services_detail_with_the_status():
     with pytest.raises(ApiError) as caught:
         client.post("/api/x", {"a": 1})
     assert caught.value.status == 501 and caught.value.message == "AI 未配置"
+    assert caught.value.code == "not_configured"
+    with pytest.raises(ApiError) as caught:
+        client.get("/api/legacy")
+    assert caught.value.status == 400 and caught.value.message == "legacy detail"
     with pytest.raises(ApiError) as caught:
         client.get("/api/txt")
     assert caught.value.status == 418 and caught.value.message == "plain words"
     with pytest.raises(ApiError) as caught:
         client.get("/api/down")
     assert caught.value.status is None and caught.value.message.startswith("ConnectError:")
+
+
+def test_bearer_token_is_only_sent_to_the_local_base_origin():
+    seen = []
+
+    def handler(request):
+        seen.append((str(request.url), request.headers.get("authorization")))
+        return httpx.Response(200, json={"ok": True})
+    client = Client("http://testserver/", transport=httpx.MockTransport(handler),
+                    token="lh_" + "x" * 32)
+    client.get("/api/papers")
+    client.get("http://testserver/api/papers")
+    client.get_bytes("https://elsewhere.example/image.jpg")
+    assert seen[0][1] == seen[1][1] == "Bearer lh_" + "x" * 32
+    assert seen[2][1] is None, "token must never leak to an external absolute URL"
 
 
 def test_upload_sends_multipart_with_the_right_field_and_type():
@@ -465,23 +487,22 @@ def test_upload_sends_multipart_with_the_right_field_and_type():
     assert requests[-1].method == "DELETE" and requests[-1].url.params["name"] == "x"
 
 
-def test_binary_version_and_setting_helpers():
+def test_binary_and_setting_helpers():
     def handler(request):
         path = request.url.path
         if path == "/api/papers/1/pdf":
             return httpx.Response(200, content=b"%PDF-bytes", headers={"content-type": "application/pdf"})
-        if path == "/api/version":
-            return httpx.Response(200, json={"ui_build": "ui-777-1234"})
-        if path == "/api/settings":
+        if path == "/api/v1/settings":
             return httpx.Response(200, json={"groups": [
                 {"switches": [{"key": "a.b", "value": 1}, {"key": "c.d", "value": False}]},
                 {"switches": [{"key": "e.f", "value": "x"}]}]})
-        return httpx.Response(404, json={"detail": "nope"})
+        return httpx.Response(404, json={"error": {
+            "code": "not_found", "message": "nope", "details": None}})
     client = _client(handler)
     assert client.get_bytes("/api/papers/1/pdf") == b"%PDF-bytes"
     assert client.get_bytes("http://testserver/api/papers/1/pdf") == b"%PDF-bytes"   # an absolute address works too
-    assert client.version() == "ui-777-1234"
     assert client.setting("c.d") is False and client.setting("e.f") == "x" and client.setting("nope") is None
     with pytest.raises(ApiError) as caught:
         client.get("/api/missing")
     assert caught.value.status == 404 and caught.value.message == "nope"
+    assert caught.value.code == "not_found"

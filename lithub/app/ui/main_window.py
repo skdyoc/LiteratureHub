@@ -1,5 +1,4 @@
 """主窗口:顶栏、获取链路栏、批量操作栏、左栏 / 列表 / 详情三栏,底部是 CDP 任务面板。
-与页面的 index.html 同一个布局、同一批控件;行为逐个对应 web/app.js 的事件处理。
 
 关窗口 = 退出(用户 2026-12-07 决定):这次运行期间有任务在跑先问一句;确认后向**自己的**服务发
 ``POST /api/shutdown``(复用原有语义:取消批次、只杀专用 Chrome、释放库锁)。附着在别人起的服务上时
@@ -7,10 +6,12 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ... import __version__
 from .. import paths
 from ..api import ApiError, Client, friendly_error
 from ..logic import chains as chain_logic
@@ -26,6 +27,7 @@ from .dialogs import imports as imports_mod
 from .dialogs import kb as kb_mod
 from .dialogs import review as review_mod
 from .flow import FlowLayout
+from .icons import icon
 from .paper_table import PaperTable, PaperTableModel
 from .pdf_view import PdfReader
 from .progress import ProgressDialog
@@ -35,26 +37,35 @@ from .widgets import confirm, prompt, toast
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    _ACTIVE_TASKS = "queued,running,awaiting_user"
     def __init__(self, base_url: str, owns_service: bool = False, transport=None, store=None,
-                 poll_interval: float = 2.0, parent=None) -> None:
+                 poll_interval: float = 2.0, parent=None, token: str | None = None,
+                 root=None) -> None:
         super().__init__(parent)
-        self.api = Client(base_url, transport=transport)
+        self.api = Client(base_url, transport=transport, token=token)
         self.base_url = base_url.rstrip("/")
         self.owns_service = owns_service
         self.poll_interval = poll_interval
-        self.store = store if store is not None else store_mod.file_store(_data_root())
+        self.data_root = root
+        from ...core.libraries import profile
+        self.store = store if store is not None else store_mod.file_store(
+            profile(Path(root)) if root is not None else _data_root())
         self.tasks = Tasks()
         reopen_bridge()                  # this window's workers reach the GUI thread through it
         self.closing = False
         self.exit_code = 0
-        self.ui_build = ""
         self._groups: list[dict] = []
         self._dialogs: dict[str, Any] = {}
         self._pdf_readers: dict[int, PdfReader] = {}
         self._settings_win: settings_window.SettingsWindow | None = None
         self._settings_on_applied: Callable | None = None   # the one-shot listener, if any
         self._stopping = False
+        self._tray = None
+        self._jobs_loading = False
         self._split_done = False
+        self._narrow = False
+        self._wide_sidebar = True
+        self._wide_detail = True
         #: set once this window has asked ITS service to stop (lithub.desktop waits for that to finish)
         self.shutdown_sent = False
         # ---- the page's `state`
@@ -64,6 +75,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.selected_id: int | None = None
         self.checked: set[int] = set()          # phase-5: multi-select paper ids
         self._rows: list[dict] = []             # current view's rows (quick-select by status)
+        self._list_request = self._detail_request = 0
         self._last_checked_id: int | None = None  # anchor row for shift-range tick selection
         self.chains: list[dict] = []            # 获取链路:下拉框里的选项与当前选择
         self.chain: str | None = None
@@ -71,7 +83,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chain_fallback_default = True
         self._chain_err_key = ""
         self._build()
-        self.setWindowTitle("LiteratureHub")
+        self._job_timer = QtCore.QTimer(self)
+        self._job_timer.setInterval(5000)
+        self._job_timer.timeout.connect(self.refresh_jobs)
+        library = Path(root).name if root is not None else ""
+        self.setWindowTitle(f"{library}  ·  LiteratureHub {__version__}" if library
+                            else f"LiteratureHub {__version__}")
         screen = QtGui.QGuiApplication.primaryScreen()
         if screen is not None:                       # generous, but never bigger than the desktop
             avail = screen.availableGeometry()
@@ -81,69 +98,192 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ================================================================ building
     #: sidebar / list / detail: the first layout, in these proportions at any window width
-    _PANES = (200, 640, 460)
+    _PANES = (226, 724, 414)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._fit_workspace()
         if not self._split_done:             # only now does the splitter have a width to share out
             self._split_done = True
             width, total = self.split.width(), sum(self._PANES)
             self.split.setSizes([width * w // total for w in self._PANES])
 
+    def _pane_button(self, shape, caption, keys, layout):
+        button = theme.button("", tip=f"显示或收起{caption}    {keys}")
+        button.setObjectName("chrome")
+        button.setAccessibleName(caption)
+        button.setCheckable(True)
+        button.setChecked(True)
+        button.setShortcut(QtGui.QKeySequence(keys))
+        button.setIcon(icon(shape))
+        button.setIconSize(QtCore.QSize(19, 19))
+        button.setFixedWidth(38)
+        button.toggled.connect(lambda on: self._change_pane(shape, on))
+        layout.addWidget(button)
+        return button
+
+    def _change_pane(self, shape, on):
+        left = shape == "left"
+        if self._narrow and on:
+            (self.detail_button if left else self.sidebar_button).setChecked(False)
+        if not self._narrow:
+            if left:
+                self._wide_sidebar = on
+            else:
+                self._wide_detail = on
+        (self.sidebar if left else self.detail).setVisible(on)
+
+    def _fit_workspace(self):
+        narrow = self.width() < 1000
+        self.brand.setVisible(not narrow)
+        self.task_button.setMaximumWidth(120 if narrow else 220)
+        self.search.setPlaceholderText("搜索文献  Ctrl+K" if narrow else "搜索题名、作者、DOI 或正文    Ctrl+K")
+        if narrow != self._narrow:
+            self._narrow = narrow
+            self.sidebar_button.setChecked(not narrow and self._wide_sidebar)
+            self.detail_button.setChecked(self._wide_detail)
+        self.bulk_layout.setDirection(QtWidgets.QBoxLayout.TopToBottom
+                                      if self.width() < 1080 else QtWidgets.QBoxLayout.LeftToRight)
+
+    def show_shortcuts(self):
+        w.text_dialog(self, "键盘快捷键",
+                      "Ctrl+K         定位搜索框\nF5             刷新文献库\n"
+                      "Ctrl+B         显示或收起导航栏\nCtrl+Shift+D   显示或收起详情栏\n"
+                      "Ctrl+S         保存正在编辑的题录\n\n"
+                      "文献列表\n↑ / ↓          浏览文献\n空格           勾选或取消当前行\n"
+                      "Shift+空格     连续勾选一段\nCtrl+A         勾选当前列表\nEsc            取消勾选\n"
+                      "双击标题       打开已有 PDF，或展开文献详情")
+
+    def _activate_paper(self, index):
+        if index.column() != PaperTableModel.COL_TITLE or not index.isValid():
+            return
+        row = self._rows[index.row()]
+        if row.get("pdf_status") == "available":
+            self.open_pdf(row["id"])
+        else:
+            self.detail_button.setChecked(True)
+
+    def _copy_paper_field(self, text, label):
+        QtWidgets.QApplication.clipboard().setText(text)
+        self.toast(f"已复制{label}")
+
+    def _paper_menu(self, position):
+        index = self.table.indexAt(position)
+        if not index.isValid():
+            return
+        row = self._rows[index.row()]
+        pid = row["id"]
+        menu = QtWidgets.QMenu(self.table)
+        menu.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+
+        def show():
+            self.detail_button.setChecked(True)
+            self.select_paper(pid)
+
+        menu.addAction("查看详情", show)
+        if row.get("pdf_status") == "available":
+            menu.addAction("打开 PDF", lambda: self.open_pdf(pid))
+        else:
+            menu.addAction("获取全文…", lambda: self.acquire.start([pid]))
+        menu.addSeparator()
+        for field, label in (("title", "标题"), ("doi", "DOI")):
+            value = str(row.get(field) or "")
+            action = menu.addAction(f"复制{label}",
+                                    lambda _=False, v=value, name=label: self._copy_paper_field(v, name))
+            action.setEnabled(bool(value))
+        menu.addSeparator()
+        menu.addAction("取消勾选此篇" if pid in self.checked else "勾选此篇",
+                       lambda: self._ticked(pid, False))
+        menu.popup(self.table.viewport().mapToGlobal(position))
+
     def _build(self) -> None:
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
+        central.setMinimumSize(760, 390)
         self.root = QtWidgets.QVBoxLayout(central)
         self.root.setContentsMargins(0, 0, 0, 0)
         self.root.setSpacing(0)
-        self.banner = theme.label("", "banner", wrap=True)
-        self.banner.setVisible(False)
-        self.root.addWidget(self.banner)
 
-        # ---- top bar: two rows (search + status, then the actions) - the page's flex-wrap, made explicit
-        top = QtWidgets.QVBoxLayout()
-        top.setContentsMargins(10, 8, 10, 2)
-        top.setSpacing(6)
-        first = QtWidgets.QHBoxLayout()
-        first.setSpacing(10)
-        brand = theme.label("LiteratureHub")
-        font = QtGui.QFont(brand.font())
-        font.setPointSize(14)
-        font.setBold(True)
-        brand.setFont(font)
+        # ---- search and actions
+        top = QtWidgets.QFrame()
+        top.setObjectName("toolbar")
+        first = QtWidgets.QHBoxLayout(top)
+        first.setContentsMargins(16, 12, 16, 12)
+        first.setSpacing(8)
+        brand_icon = theme.label("", "brand-icon")
+        brand_icon.setPixmap(icon("library", "white").pixmap(23, 23))
+        brand_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        brand_icon.setFixedSize(34, 34)
+        first.addWidget(brand_icon)
+        brand = theme.label("LiteratureHub", "brand")
+        brand.setMinimumWidth(142)
         first.addWidget(brand)
+        self.brand = brand
+        self.sidebar_button = self._pane_button("left", "导航栏", "Ctrl+B", first)
         self.search = QtWidgets.QLineEdit()
-        self.search.setPlaceholderText("全文搜索:标题/作者/摘要/正文;含中文时自动切换为子串检索(如:激波、学位论文)")
-        self.search.setMinimumWidth(260)
+        self.search.setObjectName("global-search")
+        self.search.setClearButtonEnabled(True)
+        search_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+K"), self)
+        search_shortcut.activated.connect(self.search.setFocus)
+        self.search.setToolTip("Ctrl+K 定位，回车搜索。清空搜索框恢复当前分组。")
+        self.search.textEdited.connect(self._search_edited)
+        self.search.addAction(icon("search"), QtWidgets.QLineEdit.LeadingPosition)
+        self.search.setMinimumWidth(132)
+        self.search.setMaximumWidth(580)
         self.search.returnPressed.connect(self.do_search)
-        first.addWidget(self.search, 1)
-        first.addWidget(theme.button("搜索", slot=self.do_search))
-        first.addWidget(theme.button("✕", tip="清空搜索", slot=self.clear_search))
-        first.addSpacing(16)
+        first.addWidget(self.search, 4)
+        search_button = theme.button("搜索", slot=self.do_search)
+        search_button.setFixedWidth(64)
+        first.addWidget(search_button)
+        first.addStretch(1)
         self.stat_chip = theme.label("…", "chip", tip="加载中")
-        first.addWidget(self.stat_chip)
+        self.stat_chip.setParent(self)
+        self.stat_chip.hide()
+        self.task_button = theme.button("任务中心", slot=self.open_task_center)
+        self.task_button.setIcon(icon("tasks"))
+        first.addWidget(self.task_button)
+        refresh = theme.button("", tip="刷新文献库  F5", slot=self.boot)
+        refresh.setFixedWidth(36)
+        refresh.setShortcut(QtGui.QKeySequence("F5"))
+        refresh.setAccessibleName("刷新")
+        refresh.setObjectName("chrome")
+        refresh.setIcon(icon("refresh"))
+        first.addWidget(refresh)
+        import_menu = QtWidgets.QMenu(self)
+        import_menu.addAction("导入目录…", lambda: imports_mod.import_folder(self))
+        import_menu.addAction("导入PDF", lambda: imports_mod.import_pdf(self))
+        import_button = theme.button("导入", "primary")
+        import_button.setIcon(icon("plus", "white"))
+        import_button.setMenu(import_menu)
+        first.addWidget(import_button)
+        more = QtWidgets.QMenu(self)
+        more_button = theme.button("", tip="更多操作")
+        more_button.setFixedWidth(44)
+        more_button.setAccessibleName("更多")
+        more_button.setIcon(icon("more"))
+        more_button.setObjectName("chrome")
+        more_button.setMenu(more)
+        first.addWidget(more_button)
+        self.detail_button = self._pane_button("right", "详情栏", "Ctrl+Shift+D", first)
         # 「停止服务」用文字而不是电源符号 ⏻:那个字形 Windows 自带的字体里没有,只会显示成方框
         self.b_shutdown = theme.button(
             "停止服务", "danger", "停止后台服务:取消进行中的下载、关闭专用 Chrome、退出服务并释放数据库锁。"
             "关窗口之前点这里,就不会留下后台进程", slot=self.shutdown_service)
-        first.addWidget(self.b_shutdown)
-        top.addLayout(first)
-        second = QtWidgets.QHBoxLayout()
-        second.setSpacing(6)
-        for text, tip, slot in (
-                ("导入目录…", "非破坏性扫描,不会移动或修改任何文件", lambda: imports_mod.import_folder(self)),
-                ("导入PDF", "上传一个或多个 PDF 直接入库(存入受管附件库)", lambda: imports_mod.import_pdf(self)),
-                ("在线搜索(Elsevier)", "Scopus 在线搜索,勾选结果入库(需配置 API Key)", self.open_elsevier),
-                ("审核队列", "低置信度元数据人工确认(确认/修改/拒绝,manual 留痕)", self.open_review),
-                ("重复处理", "重复文献处理:疑似同文合并(保留一篇)、同哈希文件标记副本", self.open_dups),
-                ("知识库问答", "基于全库 Markdown 的知识库问答(FTS 检索+AI;未配置密钥时如实报错)", self.open_kb),
-                ("⚙ 设置", "设置:项目里所有的开关都在这里——界面、下载来源、Sci-Hub、代理与 VPN、浏览器下载、"
-                           "AI、在线服务、导入。启用还是禁用由你决定;「应用」写入后立即生效,不用重启",
-                 lambda: self.open_settings())):
-            second.addWidget(theme.button(text, tip=tip, slot=slot))
-        second.addStretch(1)
-        top.addLayout(second)
-        self.root.addLayout(top)
+        self.b_shutdown.setParent(self)
+        self.b_shutdown.hide()
+        for caption, slot in (
+            ("清空搜索", self.clear_search),
+            ("审核队列", self.open_review),
+            ("重复处理", self.open_dups),
+            ("库管理", self.open_library_actions),
+            ("键盘快捷键", self.show_shortcuts),
+        ):
+            more.addAction(caption, slot)
+        self.chainbar_action = more.addAction("获取链路")
+        self.chainbar_action.setCheckable(True)
+        more.addSeparator()
+        more.addAction("停止服务", self.b_shutdown.click)
+        self.root.addWidget(top)
 
         # ---- 获取链路栏
         bar_tip = ("取 PDF 的方式叫「获取链路」,可以有多条。这里选中的先走;勾选「失败后换下一条」后,"
@@ -151,16 +291,25 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chainbar = QtWidgets.QFrame()
         self.chainbar.setObjectName("bar")
         self.chainbar.setToolTip(bar_tip)
-        crow = QtWidgets.QHBoxLayout(self.chainbar)
-        crow.setContentsMargins(10, 5, 10, 5)
+        chain_layout = QtWidgets.QVBoxLayout(self.chainbar)
+        chain_layout.setContentsMargins(16, 7, 16, 7)
+        chain_layout.setSpacing(5)
+        crow = QtWidgets.QHBoxLayout()
+        chain_layout.addLayout(crow)
         crow.setSpacing(8)
         crow.addWidget(theme.label("获取链路"))
         self.chain_select = QtWidgets.QComboBox()
-        self.chain_select.setMinimumWidth(220)
+        self.chain_select.setMinimumWidth(155)
+        self.chain_select.setMaximumWidth(440)
+        self.chain_select.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.chain_select.currentIndexChanged.connect(lambda *_: self._chain_picked())
-        crow.addWidget(self.chain_select)
-        crow.addWidget(theme.tool_button("↻", "重新扫描获取链路:往 extensions/acquire/ 新放了(或改了)链路文件时点这里,"
-                                             "不用重启服务", slot=lambda: self.refresh_chains()))
+        crow.addWidget(self.chain_select, 1)
+        refresh_chains = theme.tool_button("", "重新扫描获取链路，无需重启服务",
+                                           slot=lambda: self.refresh_chains())
+        refresh_chains.setIcon(icon("refresh"))
+        refresh_chains.setAccessibleName("重新扫描获取链路")
+        refresh_chains.setFixedWidth(36)
+        crow.addWidget(refresh_chains)
         crow.addWidget(theme.button("⚙ 下载选项", tip="打开「设置」窗口的下载分组:用哪些来源、Sci-Hub 的重试与超时、"
                                        "代理与 VPN、镜像列表——都由你决定", slot=lambda: self.open_settings("多源下载")))
         self.chain_fallback = QtWidgets.QCheckBox("失败后换下一条")
@@ -175,42 +324,63 @@ class MainWindow(QtWidgets.QMainWindow):
         # where "检测不到代理时会自动启动 …" is said. (It used to be elided to one line: on a 1440-wide
         # window exactly that part was cut off, visible only on hover.)
         self.chain_note = theme.label("", "note", wrap=True)
-        crow.addWidget(self.chain_note, 1)
+        crow.addStretch(1)
+        chain_layout.addWidget(self.chain_note)
         self.chainbar.setVisible(False)
+        self.chainbar_action.toggled.connect(lambda on: self.chainbar.setVisible(on and bool(self.chains)))
         self.root.addWidget(self.chainbar)
 
         # ---- 批量操作栏(有勾选才出现)
         self.bulkbar = QtWidgets.QFrame()
-        self.bulkbar.setObjectName("bar")
-        brow = QtWidgets.QHBoxLayout(self.bulkbar)
-        brow.setContentsMargins(10, 5, 10, 5)
+        self.bulkbar.setObjectName("bulk")
+        self.bulk_layout = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.TopToBottom, self.bulkbar)
+        self.bulk_layout.setContentsMargins(16, 8, 16, 8)
+        self.bulk_layout.setSpacing(12)
+        brow = QtWidgets.QHBoxLayout()
+        self.bulk_layout.addLayout(brow)
         brow.setSpacing(8)
         self.bulk_count = theme.label("已选 0", "chip")
         brow.addWidget(self.bulk_count)
-        brow.addWidget(theme.button("批量转MD", tip="对所选中无 MD 的文献逐篇调用 MinerU(并发 1,进度提示)",
-                                    slot=lambda: self.acquire.start_bulk_convert(self.checked)))
-        brow.addWidget(theme.button("批量获取全文", tip="批量获取全文:按「获取链路」下拉框的选择来取"
-                                       "(默认多源下载优先,失败再转 CDP 浏览器);带进度条",
-                                    slot=lambda: self.acquire.start(self.checked)))
-        brow.addWidget(theme.button("CDP批量下载", tip="CDP 批量下载:仅限文献类(article/thesis/conference)且无 PDF;"
-                                       "首次进入每个出版商域名会暂停等你完成人机验证",
-                                    slot=lambda: self.acquire.start_cdp(self.checked)))
-        brow.addWidget(theme.button("批量移除", tip="移除所选文献记录(可选同时删受管附件,原文件永不触碰)",
-                                    slot=self.bulk_remove))
-        brow.addWidget(theme.label("分组:"))
+        download = theme.button("批量获取全文", "primary", "按所选获取链路下载",
+                                slot=lambda: self.acquire.start(set(self.checked)))
+        download.setIcon(icon("download", "white"))
+        brow.addWidget(download)
+        brow.addWidget(theme.button("批量转MD", tip="仅处理缺少 Markdown 的已选文献",
+                                    slot=lambda: self.acquire.start_bulk_convert(set(self.checked))))
+        brow.addWidget(theme.button("CDP批量下载", tip="通过浏览器获取缺少 PDF 的文献",
+                                    slot=lambda: self.acquire.start_cdp(set(self.checked))))
+        brow.addStretch(1)
+        groups = QtWidgets.QHBoxLayout()
+        groups.setSpacing(6)
+        self.bulk_layout.addLayout(groups)
         self.bk_group = QtWidgets.QComboBox()
         self.bk_group.setMinimumWidth(140)
-        brow.addWidget(self.bk_group)
-        brow.addWidget(theme.button("加入", slot=lambda: self.bulk_group("add")))
-        brow.addWidget(theme.button("移出", slot=lambda: self.bulk_group("remove")))
-        brow.addWidget(theme.button("取消选择", slot=self.clear_checked))
-        brow.addStretch(1)
+        self.bk_group.setMaximumWidth(190)
+        self.bk_group.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.bk_group.setAccessibleName("批量操作的目标分组")
+        groups.addWidget(self.bk_group)
+        groups.addWidget(theme.button("加入", slot=lambda: self.bulk_group("add")))
+        groups.addWidget(theme.button("移出", slot=lambda: self.bulk_group("remove")))
+        groups.addSpacing(12)
+        remove = theme.button("批量移除", tip="移除所选文献，可选择同时删除托管附件副本",
+                              slot=self.bulk_remove)
+        remove.setObjectName("remove-items")
+        groups.addWidget(remove)
+        groups.addWidget(theme.button("取消选择", tip="列表内可按 Esc", slot=self.clear_checked))
+        groups.addStretch(1)
         self.bulkbar.setVisible(False)
         self.root.addWidget(self.bulkbar)
 
         # ---- three panes
         self.split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        self.split.setObjectName("workspace")
+        self.split.setHandleWidth(3)
+        self.split.setChildrenCollapsible(False)
         self.sidebar = Sidebar()
+        self.sidebar.add_action("任务中心", self.open_task_center, top=True)
+        self.sidebar.add_action("在线搜索(Elsevier)", self.open_elsevier)
+        self.sidebar.add_action("知识库问答", self.open_kb)
+        self.sidebar.add_action("设置", self.open_settings)
         self.sidebar.navigated.connect(self._navigated)
         self.sidebar.group_toggled.connect(self._group_toggled)
         self.sidebar.new_group.connect(self.new_group)
@@ -220,39 +390,94 @@ class MainWindow(QtWidgets.QMainWindow):
         self.split.addWidget(self.sidebar)
 
         listp = QtWidgets.QWidget()
+        listp.setMinimumWidth(432)
+        self.list_pane = listp
         lv = QtWidgets.QVBoxLayout(listp)
-        lv.setContentsMargins(0, 8, 0, 0)
+        lv.setContentsMargins(0, 0, 0, 0)
         lv.setSpacing(6)
         head = QtWidgets.QHBoxLayout()
+        head.setContentsMargins(16, 12, 12, 8)
+        head.setSpacing(7)
         self.sort_box = QtWidgets.QComboBox()
         for value, text in texts.SORT_OPTIONS:
             self.sort_box.addItem(text, value)
         self.sort_box.setCurrentIndex(0)
+        self.sort_box.setMinimumWidth(96)
+        self.sort_box.setAccessibleName("文献排序")
         self.sort_box.currentIndexChanged.connect(lambda *_: self._sort_picked())
-        head.addWidget(self.sort_box)
-        self.list_title = theme.label("全部文献")
+        self.list_title = theme.label("全部文献", "title")
+        self.list_title.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Preferred)
+        self.list_title.setMinimumWidth(78)
         self.list_title.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         head.addWidget(self.list_title)
+        self.list_count = theme.label("", "result-count")
+        head.addWidget(self.list_count)
         head.addStretch(1)
-        head.addWidget(theme.label("快捷选:", "hint", tip="把当前分组(列表)中符合状态的文献加入已选,可配合上方的批量操作"))
+        quick = QtWidgets.QMenu(self)
+        quick.addAction("勾选当前列表", lambda: self.select_all(True))
+        quick.addAction("取消勾选", self.clear_checked)
         for field, want, text in texts.QUICK_SELECTS:
-            head.addWidget(theme.button(text, tip=f"把当前列表里 {text} 的文献加入已选",
-                                        slot=lambda _f=field, _w=want: self.quick_select(_f, _w)))
+            quick.addAction(text, lambda _checked=False, f=field, w=want: self.quick_select(f, w))
+        filter_button = theme.button("快捷选择", tip="按附件状态勾选文献，或勾选整个列表")
+        self.quick_button = filter_button
+        filter_button.setMenu(quick)
+        filter_button.setMinimumWidth(88)
+        head.addWidget(filter_button)
+        head.addWidget(self.sort_box)
+        self.view_toggle = theme.button("紧凑表格", tip="切换文献列表与紧凑表格")
+        self.view_toggle.setMinimumWidth(78)
+        head.addWidget(self.view_toggle)
         lv.addLayout(head)
+        self.search_bar = QtWidgets.QFrame()
+        self.search_bar.setObjectName("bar")
+        summary = QtWidgets.QHBoxLayout(self.search_bar)
+        summary.setContentsMargins(18, 5, 12, 5)
+        self.query_label = theme.label("")
+        self.query_label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        summary.addWidget(self.query_label, 1)
+        self.reset_query = theme.button("清除搜索", slot=self.clear_search)
+        summary.addWidget(self.reset_query)
+        self.search_bar.hide()
+        lv.addWidget(self.search_bar)
         self.model = PaperTableModel()
         self.table = PaperTable(self.model)
         self.table.clicked_paper.connect(self._row_clicked)
+        self.table.setAccessibleName("文献列表")
+        self.table.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._paper_menu)
+        self.table.doubleClicked.connect(self._activate_paper)
+        for keys, action in (("Ctrl+A", lambda: self.select_all(True)),
+                             ("Esc", self.clear_checked)):
+            shortcut = QtGui.QShortcut(QtGui.QKeySequence(keys), self.table)
+            shortcut.setContext(QtCore.Qt.WidgetShortcut)
+            shortcut.activated.connect(action)
         self.table.ticked.connect(self._ticked)
+        self.table.acquire_paper.connect(lambda pid: self.acquire.start([pid]))
         self.table.header.toggled.connect(self.select_all)
+        self.view_toggle.clicked.connect(self._toggle_table_mode)
+        if self.store.get("lh.library.compact") == "1":
+            self._toggle_table_mode()
         lv.addWidget(self.table, 1)
         self.empty = theme.label("没有符合条件的文献", "hint")
         self.empty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.empty.setVisible(False)
         self.empty.setMinimumHeight(48)
         lv.addWidget(self.empty)
+        self.first_import = theme.button("导入第一份 PDF", "primary", slot=lambda: imports_mod.import_pdf(self))
+        self.first_import.hide()
+        lv.addWidget(self.first_import, 0, QtCore.Qt.AlignHCenter)
+        self.retry_list = theme.button("重新加载", slot=self.load_papers)
+        self.retry_list.hide()
+        lv.addWidget(self.retry_list, 0, QtCore.Qt.AlignHCenter)
+        self.list_footer = theme.label("", "list-footer", wrap=True)
+        lv.addWidget(self.list_footer)
         self.split.addWidget(listp)
+        listp.installEventFilter(self)
 
         self.detail = DetailPane(self)
+        save = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+S"), self.detail)
+        save.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        save.activated.connect(self.detail.save)
         self.split.addWidget(self.detail)
         # the list is the working area: it takes whatever the window has to spare. The three
         # widths themselves are applied when the window is first shown (showEvent) - a splitter
@@ -266,9 +491,40 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress = ProgressDialog(self)
         self.acquire = AcquireController(self)
         self.cdp_panel = CdpPanel(self)
-        self.conn = theme.label("", "hint")
+        if self.data_root is not None:
+            path = Path(self.data_root)
+            current = theme.button(f"当前库  {path.name or path.anchor}", tip=str(path),
+                                   slot=self.open_library_actions)
+            current.setObjectName("library-location")
+            current.setIcon(icon("folder"))
+            current.setMaximumWidth(270)
+            self.statusBar().addWidget(current)
+        self.conn = theme.label("", "connection")
         self.statusBar().addPermanentWidget(self.conn)
         self.set_online(True)
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "list_pane", None) and event.type() == QtCore.QEvent.Resize:
+            self._fit_list_header(event.size().width())
+        return super().eventFilter(watched, event)
+
+    def _fit_list_header(self, width):
+        # The splitter can make the list narrow even on a large desktop.
+        narrow = width < 540
+        self.list_count.setVisible(not narrow)
+        self.quick_button.setMinimumWidth(68 if narrow else 88)
+        self.quick_button.setText("勾选" if narrow else "快捷选择")
+        self.view_toggle.setMinimumWidth(58 if narrow else 78)
+        if self.table.compact:
+            self.view_toggle.setText("列表" if narrow else "文献列表")
+        else:
+            self.view_toggle.setText("表格" if narrow else "紧凑表格")
+
+    def _toggle_table_mode(self) -> None:
+        compact = not self.table.compact
+        self.table.set_compact(compact)
+        self._fit_list_header(self.list_pane.width())
+        self.store.set("lh.library.compact", "1" if compact else "0")
 
     # ================================================================ threads
     def run(self, name: str, fn: Callable, *args, done: Callable | None = None,
@@ -301,8 +557,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def set_online(self, ok: bool) -> None:
         if self._stopping:
             return
-        self.conn.setText(f"● 已连接 {self.base_url}" if ok else f"○ 服务不可达 {self.base_url}")
-        self.conn.setStyleSheet(f"color:{theme.OK};" if ok else f"color:{theme.BAD};")
+        endpoint = "本地服务" if self.data_root is not None else self.base_url
+        self.conn.setToolTip(self.base_url)
+        self.conn.setText(f"● 已连接 {endpoint}" if ok else f"○ 服务不可达 {endpoint}")
+        self.conn.setStyleSheet("color:#197565;" if ok else f"color:{theme.BAD};")
 
     def toast(self, msg: str, is_err: bool = False) -> None:
         if not self.closing:
@@ -313,13 +571,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ================================================================ boot & refresh
     def boot(self) -> None:
-        self.run("读取版本", lambda: self.api.version(), done=lambda v: setattr(self, "ui_build", v),
-                 fail=lambda _e: None)
         self.refresh_stats()
         self.refresh_papers()
         self.refresh_jobs()
         self.refresh_groups()
         self.load_chains()            # 获取链路下拉框(失败不影响其余功能,按钮退回原行为)
+        self._job_timer.start()
 
     def refresh_after_acquire(self, ids) -> None:
         self.refresh_stats()
@@ -342,12 +599,34 @@ class MainWindow(QtWidgets.QMainWindow):
                                f"{s.get('with_md', 0)} MD / {s.get('files', 0)} 文件")
         self.stat_chip.setToolTip(self.stat_chip.text())
         self.sidebar.set_stats(s)
+        self.sidebar.mark_active(self.filter)
 
     def refresh_papers(self) -> None:
         self.load_papers()
 
     def refresh_jobs(self) -> None:
-        self.run("读取任务", lambda: self.api.get(paths.JOBS, limit=8), done=self.sidebar.set_jobs)
+        if self._stopping or self.closing or self._jobs_loading:
+            return
+        self._jobs_loading = True
+
+        def job() -> list:
+            result = self.api.get(paths.TASKS, status=self._ACTIVE_TASKS, limit=50, timeout=2.0)
+            return result.get("tasks") or []
+
+        def done(tasks: list) -> None:
+            self._jobs_loading = False
+            awaiting = sum(task.get("status") == "awaiting_user" for task in tasks)
+            caption = f"待处理 · {awaiting}" if awaiting else (
+                f"任务中心 · {len(tasks)}" if tasks else "任务中心")
+            self.task_button.setText(caption)
+            self.task_button.setToolTip(f"打开任务中心，{awaiting} 项任务需要处理")
+            theme.set_prop(self.task_button, "warning" if awaiting else "")
+            self.sidebar.set_jobs(tasks)
+
+        def failed(_error) -> None:
+            self._jobs_loading = False
+
+        self.run("读取任务状态", job, done=done, fail=failed)
 
     def refresh_groups(self) -> None:
         self.run("读取分组", lambda: self.api.get(paths.GROUPS), done=self._show_groups)
@@ -369,47 +648,114 @@ class MainWindow(QtWidgets.QMainWindow):
     # ================================================================ the list
     def load_papers(self) -> None:
         params = filters.list_params(self.query, self.filter, self.sort)
-        self.run("读取列表", lambda: self.api.get(paths.PAPERS, **params), done=self._show_rows)
+        self._list_request += 1
+        request = self._list_request
+        self.search_bar.setVisible(bool(self.query))
+        self.query_label.setText(f"搜索  “{self.query}”")
+        self.query_label.setToolTip(self.query)
+        self.retry_list.hide()
+        self.first_import.hide()
+        self.empty.hide()
+        self.list_count.setText("读取中")
+        self.list_footer.setText("正在读取文献…")
+
+        def done(rows: list) -> None:
+            if request != self._list_request:
+                return
+            if self.filter.group == "recent":
+                by_id = {row["id"]: row for row in rows}
+                rows = [by_id[pid] for pid in self._recent_papers() if pid in by_id]
+            self._show_rows(rows)
+            self.first_import.setVisible(not rows and not self.query and self.filter.group == "all")
+
+        def failed(error: Exception) -> None:
+            if request != self._list_request:
+                return
+            self._show_rows([])
+            self.list_count.setText("读取失败")
+            self.empty.setText("读取文献失败，请重试")
+            self.list_footer.setText("请确认本地服务正在运行，再点击重新加载。"
+                                     if isinstance(error, ApiError) and error.status is None
+                                     else str(error))
+
+            self.retry_list.show()
+
+        self.run("读取列表", lambda: self.api.get(paths.PAPERS, **params), done=done, fail=failed)
 
     def _show_rows(self, rows: list) -> None:
         self._rows = list(rows)
         self._last_checked_id = None
         self.model.set_rows(self._rows)
+        current = self.model.row_of(self.selected_id) if self.selected_id is not None else None
+        if current is None and self.selected_id is not None:
+            self.select_paper(None)
+        elif current is not None:
+            self.table.setCurrentIndex(self.model.index(current, PaperTableModel.COL_TITLE))
         self.model.set_selected(self.selected_id)
-        self.table.header.set_checked(bool(rows) and all(r["id"] in self.checked for r in rows))
+        self.empty.setText("没有符合条件的文献" if self.query or self.filter.group != "all"
+                           else "库中暂无文献，可从上方「导入」添加 PDF 或目录")
+        self.table.setVisible(bool(rows))
+        self.checked.intersection_update(r["id"] for r in rows)
+        self.refresh_bulkbar()
         self.empty.setVisible(not rows)
+        self.list_count.setText(f"{len(rows)} 篇")
+        pdf = sum(row.get("pdf_status") == "available" for row in rows)
+        indexed = sum(PaperTableModel.is_searchable(row) for row in rows)
+        self.list_footer.setText(f"{len(rows)} 篇文献   ·   {pdf} 篇有 PDF   ·   {indexed} 篇全文可检索")
 
     def select_paper(self, pid: int | None) -> None:
+        self._detail_request += 1
+        request = self._detail_request
         self.selected_id = pid
         self.model.set_selected(pid)
-        if pid is None:
+        row = self.model.row_of(pid) if pid is not None else None
+        if row is None:
+            self.table.clearSelection()
+        elif self.table.currentIndex().row() != row:
+            self.table.setCurrentIndex(self.model.index(row, PaperTableModel.COL_TITLE))
+        if pid != self.detail.paper_id:
             self.detail.show_empty()
+        if pid is None:
             return
 
         def late(d: dict, _pid=pid) -> None:    # a slow answer for a paper already left
-            if _pid == self.selected_id:
+            if request == self._detail_request and _pid == self.selected_id:
                 self.detail.show_paper(d)
         self.run("读取文献", lambda: self.api.get(paths.PAPER.format(pid)), done=late)
 
     def _row_clicked(self, pid: int) -> None:
+        if self._narrow and self.sidebar_button.isChecked():
+            self.detail_button.setChecked(True)
         self.select_paper(pid)
 
+    def _search_edited(self, text: str) -> None:
+        if not text and self.query:
+            self.do_search()
+
     def do_search(self) -> None:
-        self.query = self.search.text().strip()
+        query = self.search.text().strip()
+        if query != self.query:
+            self._show_rows([])
+        self.query = query
         self.load_papers()
 
     def clear_search(self) -> None:
-        self.search.setText("")
-        self.query = ""
-        self.load_papers()
+        self.search.clear()
+        self.do_search()
 
     def _sort_picked(self) -> None:
         self.sort = self.sort_box.currentData() or "updated_desc"
         self.load_papers()
 
     def _navigated(self, flt: filters.Filter) -> None:
+        if flt != self.filter:
+            self._show_rows([])
         self.filter = flt
-        self.list_title.setText(flt.title)
+        self.list_title.setText("最近阅读" if flt.group == "recent" else flt.title)
+        self.list_title.setToolTip(self.list_title.text())
+        if self._narrow and self.sidebar_button.isChecked():
+            self.sidebar_button.setChecked(False)
+            self.detail_button.setChecked(self._wide_detail)
         self.sidebar.mark_active(flt)
         self.sidebar.mark_group(flt.group_id)
         self.load_papers()
@@ -451,6 +797,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def clear_checked(self) -> None:
         self.checked.clear()
+        self._last_checked_id = None
         self.refresh_bulkbar()
 
     def refresh_bulkbar(self) -> None:
@@ -458,15 +805,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bulkbar.setVisible(n > 0)
         self.bulk_count.setText(f"已选 {n}")
         self.model.set_checked(self.checked)
+        self.bulk_count.setToolTip("只处理当前列表内勾选的文献")
         self.table.header.set_checked(bool(self._rows) and all(r["id"] in self.checked for r in self._rows))
 
     # ---- bulk operations ------------------------------------------------------
     def bulk_remove(self) -> None:
-        ids = list(self.checked)
-        del_files = self._confirm(
-            f"移除 {len(ids)} 篇文献的数据库记录?\n\n"
-            "【同时删除受管附件?】确定=删除 data/library 内副本(原文件永不触碰);取消=仅移除记录")
-        if not self._confirm(f"最终确认:移除 {len(ids)} 篇{'(含受管附件)' if del_files else '(仅记录)'}。继续?"):
+        ids = sorted(self.checked)
+        if not ids:
+            return
+        del_files = w.confirm_with_option(
+            self, f"从文献库移除当前列表中勾选的 {len(ids)} 篇文献？",
+            "同时删除受管附件副本", "移除文献")
+        if del_files is None:
             return
 
         def job() -> dict:
@@ -476,7 +826,7 @@ class MainWindow(QtWidgets.QMainWindow):
         def done(r: dict) -> None:
             ok_n = sum(1 for x in (r.get("results") or []) if not x.get("error"))
             self.toast(f"已移除 {ok_n}/{len(ids)}(受管附件删除={str(del_files).lower()};原文件未动)")
-            self.checked.clear()
+            self.checked.difference_update(ids)
             self.refresh_bulkbar()
             self.refresh_stats()
             self.refresh_papers()
@@ -601,7 +951,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def render_chain_bar(self) -> None:
         # 没有链路可选(后端没有这个接口或服务异常)时整栏收起,不留一个空下拉框
-        self.chainbar.setVisible(bool(self.chains))
+        self.chainbar_action.setEnabled(bool(self.chains))
+        self.chainbar.setVisible(bool(self.chains) and self.chainbar_action.isChecked())
         saved = self.store.get(chain_logic.CHAIN_STORE["chain"])
         # 记住的链路被删了(热插拔文件拿走)就退回默认值,不让下拉框停在空选项上
         self.chain = chain_logic.current_chain(self.chains, saved, self.chain_default)
@@ -656,6 +1007,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self.render_chain_bar()
 
     # ================================================================ settings
+    def open_task_center(self) -> None:
+        try:
+            from .task_center import TaskCenter
+            TaskCenter(self.api, self).exec()
+        except ImportError:
+            self.toast("任务中心尚未安装", True)
+        except Exception as e:
+            self.toast(f"任务中心打开失败: {e}", True)
+
+    def open_library_actions(self) -> None:
+        try:
+            from .library_actions import LibraryActions
+            dialog = LibraryActions(self.api, self)
+            dialog.exec()
+            if dialog.relocated:
+                self.refresh_stats()
+                self.refresh_groups()
+                self.refresh_papers()
+                if self.selected_id is not None:
+                    self.select_paper(self.selected_id)
+        except ImportError:
+            self.toast("库管理尚未安装", True)
+        except Exception as e:
+            self.toast(f"库管理打开失败: {e}", True)
+
     def open_settings(self, group: str | None = None, parent=None, on_applied: Callable | None = None) -> None:
         """One settings window at a time, re-used every time (the page re-reads and re-renders
         its one modal). `parent` makes it open above e.g. the 发起前询问 dialog: while that
@@ -699,6 +1075,16 @@ class MainWindow(QtWidgets.QMainWindow):
     def open_kb(self) -> None:
         self._dialog("kb", lambda: kb_mod.KbDialog(self)).pop_up()
 
+    def _recent_papers(self) -> list[int]:
+        return [int(part) for part in (self.store.get("lh.library.recent") or "").split(",")
+                if part.isascii() and part.isdecimal()]
+
+    def note_read(self, pid: int) -> None:
+        recent = [pid, *(p for p in self._recent_papers() if p != pid)]
+        self.store.set("lh.library.recent", ",".join(map(str, recent[:100])))
+        if self.filter.group == "recent":
+            self.load_papers()
+
     # ================================================================ PDF
     def open_pdf(self, pid: int, _status=None) -> None:
         """「打开PDF」:用哪个看是用户的开关(app.pdf_reader);内置阅读器不行时退回系统默认程序。"""
@@ -721,6 +1107,7 @@ class MainWindow(QtWidgets.QMainWindow):
             how, data, why = out
             if data is not None:
                 self.show_pdf_reader(pid, data)
+                self.note_read(pid)
                 return
             if how == "builtin":
                 self.toast(f"内置阅读器不可用({why})——改用系统默认程序打开", True)
@@ -741,18 +1128,56 @@ class MainWindow(QtWidgets.QMainWindow):
         reader.show()
 
     def open_external(self, path: str) -> None:
-        url = QtCore.QUrl(self.base_url + path)
-        if not QtGui.QDesktopServices.openUrl(url):
-            self.toast(f"无法交给系统程序打开,地址是:{url.toString()}", True)
+        """Open a local authenticated copy in the user's system reader.
 
-    # ================================================================ stale / stop / close
-    def show_stale_banner(self) -> None:
-        if self.banner.isVisible():
-            return
-        self.banner.setText("后端代码已更新,当前 app 窗口是旧版(确认面板不会显示)。"
-                            "请关闭并重新启动 app 后再跑批次。")
-        self.banner.show()
+        Passing a protected HTTP API URL directly to the OS drops the Bearer
+        token. Download through the same Client first and open only the
+        temporary, verified local copy.
+        """
+        from hashlib import sha256
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
 
+        if not hasattr(self, "_reader_cache"):
+            self._reader_cache = TemporaryDirectory(prefix="literaturehub-reader-", ignore_cleanup_errors=True)
+        cache = Path(self._reader_cache.name)
+
+        def job() -> Path:
+            from tempfile import NamedTemporaryFile
+
+            data = self.api.get_bytes(path)
+            if not data.startswith(b"%PDF-"):
+                raise ValueError("服务没有返回有效的 PDF")
+            file = cache / f"{sha256(data).hexdigest()}.pdf"
+            if not file.is_file():
+                with NamedTemporaryFile(dir=cache, delete=False) as temp:
+                    temporary = Path(temp.name)
+                    try:
+                        temp.write(data)
+                    except BaseException:
+                        temp.close()
+                        temporary.unlink(missing_ok=True)
+                        raise
+                try:
+                    temporary.replace(file)
+                except PermissionError:
+                    if not file.is_file():
+                        raise
+                finally:
+                    temporary.unlink(missing_ok=True)
+            return file
+
+        def done(file: Path) -> None:
+            if QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(file))):
+                parts = path.strip("/").split("/")
+                if len(parts) >= 2 and parts[-2].isascii() and parts[-2].isdecimal():
+                    self.note_read(int(parts[-2]))
+            else:
+                self.toast(f"无法交给系统程序打开，文件已缓存于 {file}", True)
+
+        self.run("准备系统阅读器", job, done=done)
+
+    # ================================================================ stop / close
     def shutdown_service(self) -> None:
         if not self._confirm("关闭后台服务?\n\n· 取消进行中的 CDP 批量下载\n· 关闭专用 Chrome 窗口\n"
                              "· 退出后端服务并释放数据库锁\n\n之后即可放心关闭本窗口。"):
@@ -761,13 +1186,21 @@ class MainWindow(QtWidgets.QMainWindow):
         def job() -> None:
             try:
                 self.api.post(paths.SHUTDOWN, {})
-            except ApiError:
-                pass                    # the server exits mid-response; that IS the success path
+            except ApiError as exc:
+                if exc.status is not None:
+                    raise
+                try:
+                    self.api.get("/api/v1/health", timeout=1)
+                except ApiError as probe:
+                    if probe.status is None:
+                        return
+                raise exc
         self.run("关闭后台服务", job, done=lambda _out: self._service_stopped())
 
     def _service_stopped(self) -> None:
         self.set_online(False)          # first: the lamp must say the service is gone (it stops updating afterwards)
         self._stopping = True
+        self._job_timer.stop()
         self.show_stopped_page()
 
     def show_stopped_page(self) -> None:
@@ -775,7 +1208,7 @@ class MainWindow(QtWidgets.QMainWindow):
         v = QtWidgets.QVBoxLayout(page)
         v.addStretch(1)
         for text, name in (("服务已停止", "title"),
-                           ("后台进程与数据库锁已释放,现在可以关闭本窗口。", ""),
+                           ("可以关闭本窗口。后台任务清理和释放数据库锁可能还需几秒。", ""),
                            ("下次使用:双击 start.bat(或 LiteratureHub.exe)", "hint")):
             lbl = theme.label(text, name)
             lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -785,26 +1218,95 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cdp_panel.chip.setVisible(False)
 
     def _server_running_jobs(self) -> list[str]:
-        """Batches somebody started from the browser page attached to OUR service."""
+        """Include persistent tasks and legacy batches lacking task records."""
+        names = []
+        try:
+            result = self.api.get(paths.TASKS, status=self._ACTIVE_TASKS, limit=50, timeout=2.0)
+            tasks = result.get("tasks") or []
+        except Exception:
+            tasks = []
+        names.extend(f"{task['task_type']} #{task['id']}" for task in tasks)
+        covered = {task.get("legacy_job_id") for task in tasks}
         try:
             jobs = self.api.get(paths.JOBS, limit=50, timeout=2.0)
         except Exception:
-            return []
-        return [f"{j.get('kind')} #{j.get('id')}" for j in jobs if j.get("status") == "running"]
+            return names
+        names.extend(f"{job.get('kind')} #{job.get('id')}" for job in jobs
+                     if job.get("status") == "running" and job.get("id") not in covered)
+        return names
+
+    def _close_with_tasks(self, names: list[str]) -> str:
+        title = f"有 {len(names)} 个任务还在进行"
+        tasks = ", ".join(names)
+        if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            action = ("关窗口会结束程序并停止后台服务。仍要退出?" if self.owns_service
+                      else "关窗口后它们的结果不会再显示。仍要关闭?")
+            return "exit" if self._confirm(f"{title}:{tasks}\n\n{action}") else "cancel"
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Question, title, tasks, parent=self)
+        box.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        box.setInformativeText("可隐藏窗口，让任务继续运行，并从系统托盘恢复窗口。")
+        background = box.addButton("转入后台", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        exit_text = "退出并停止服务" if self.owns_service else "关闭窗口"
+        quit_button = box.addButton(exit_text, QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(background)
+        box.setEscapeButton(cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == background:
+            return "background"
+        return "exit" if clicked == quit_button else "cancel"
+
+    def _hide_to_tray(self) -> None:
+        if self._tray is None:
+            icon = self.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DirHomeIcon)
+            self._tray = QtWidgets.QSystemTrayIcon(icon, self)
+            self._tray.setToolTip("LiteratureHub")
+            menu = QtWidgets.QMenu(self)
+            menu.addAction("显示文献库", self._restore_from_tray)
+            menu.addAction("退出", self._quit_from_tray)
+            self._tray.setContextMenu(menu)
+            self._tray.activated.connect(self._tray_activated)
+        self._tray.show()
+        self.hide()
+        self.cdp_panel.chip.hide()
+
+    def _tray_activated(self, reason) -> None:
+        if reason in (QtWidgets.QSystemTrayIcon.ActivationReason.Trigger,
+                      QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick):
+            self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if self._tray is not None:
+            self._tray.hide()
+
+    def _quit_from_tray(self) -> None:
+        self._restore_from_tray()
+        self.close()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._stopping:                # the service is already gone: just close
             event.accept()
             return
-        names = sorted(set(self.tasks.running()))
+        names = sorted(set(self.tasks.running()) - {"读取任务状态"})
         if self.owns_service:
             names = sorted(set(names) | set(self._server_running_jobs()))
         if names:
-            what = ("关窗口会结束程序并停止后台服务。仍要退出?" if self.owns_service
-                    else "关窗口后它们的结果不会再显示。仍要关闭?")
-            if not self._confirm(f"有 {len(names)} 个任务还在进行:{', '.join(names)}\n\n{what}"):
+            choice = self._close_with_tasks(names)
+            if choice == "background":
+                self._hide_to_tray()
+            if choice != "exit":
                 event.ignore()
                 return
+        if self.detail.has_drafts() and not self._confirm("有文献草稿尚未保存。放弃草稿并退出？"):
+            event.ignore()
+            return
+        self._job_timer.stop()
+        if self._tray is not None:
+            self._tray.hide()
         self.closing = True
         close_bridge()                    # workers stop quietly from here on
         self._stopping = True
@@ -830,6 +1332,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._fit_workspace()
         if self.cdp_panel.chip.isVisible():
             self.cdp_panel.place_chip()
 

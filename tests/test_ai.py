@@ -56,7 +56,7 @@ def test_ai_not_configured_is_honest_501(client, papers_root, monkeypatch):
         pid = _import_with_md(client, papers_root)
         r = client.post(f"/api/ai/{pid}/summarize")
         assert r.status_code == 501, r.text
-        assert "not configured" in r.json()["detail"].lower()
+        assert "not configured" in r.json()["error"]["message"].lower()
         run = m_db()._conn.execute(
             "SELECT kind, status FROM ai_runs ORDER BY id DESC LIMIT 1").fetchone()
         assert run["kind"] == "summarize" and run["status"] == "not_configured"
@@ -115,11 +115,9 @@ def test_ollama_provider_keyless_and_install_guidance(client, papers_root,
                                        "base_url": "http://127.0.0.1:9/v1",
                                        "model": "x"}
     try:
-        from fastapi.testclient import TestClient
-        with TestClient(m.app) as c:
-            r = c.post("/api/ai/kb/ask", json={"question": "catalyst temperature"})
-            assert r.status_code == 502, r.text
-            assert "Ollama" in r.json()["detail"] and "安装" in r.json()["detail"]
+        r = client.post("/api/ai/kb/ask", json={"question": "catalyst temperature"})
+        assert r.status_code == 502, r.text
+        assert "Ollama" in r.json()["error"]["message"] and "安装" in r.json()["error"]["message"]
     finally:
         m.cfg._data["connectors"]["ai"] = old
 
@@ -311,6 +309,7 @@ def test_trigram_chinese_substring_search(client, papers_root):
     # English word search does not regress
     hits = client.get("/api/papers", params={"query": "catalyst"}).json()
     assert any("catalyst" in (p["title"] or "").lower() for p in hits)
-    # <3 chars honestly returns nothing
-    assert client.get("/api/papers",
-                      params={"query": "位论", "mode": "substring"}).json() == []
+    # Short terms still have content even though FTS5 has no trigram for them.
+    for term in ("位论", "遗"):
+        short = client.get("/api/v1/papers", params={"query": term, "mode": "substring"}).json()
+        assert any(p["id"] == zh["id"] and term in p["snippet"] for p in short)

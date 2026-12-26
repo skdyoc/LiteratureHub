@@ -33,7 +33,7 @@
         def fetch(self, paper, workdir, ctx):
             if ctx.option("fast_mode"): ...
 
-- 声明过的开关自动出现在页面的「设置」窗口里(按 ``group`` 分组),由用户自己勾;
+- 声明过的开关自动出现在 app 的「设置」窗口里(按 ``group`` 分组),由用户自己勾;
   **没声明的开关读不到**(``ctx.option`` 抛 KeyError)——所以它不可能被你悄悄写死;
 - 默认值(``Switch.default``)要保持原有行为:复用别人现成的模块 / 下载器时,默认就是
   那个模块原本的行为;你自己新加的可选能力默认关。拿不准就选「保持原样」;
@@ -105,11 +105,16 @@ class ChainContext:
 
     def __init__(self, cfg, db, batch_id: int, chain=None,
                  is_cancelled: Callable[[], bool] | None = None,
-                 report: Callable[[int, str], None] | None = None):
+                 report: Callable[[int, str], None] | None = None,
+                 *, task_id: int | None = None, manager=None,
+                 temp_root: Path | None = None):
         self.cfg = cfg
         self.db = db
         self.batch_id = batch_id
         self.chain = chain
+        self.task_id = task_id
+        self.manager = manager
+        self.temp_root = Path(temp_root) if temp_root is not None else None
         self._is_cancelled = is_cancelled or (lambda: False)
         self._report = report
         self._slots: dict[str, dict] = {}
@@ -198,7 +203,7 @@ class AcquireChain:
         """
         raise NotImplementedError(f"acquire chain {self.NAME!r} does not implement fetch()")
 
-    def run_batch(self, paper_ids: list[int], ui: str | None = None) -> dict:
+    def run_batch(self, paper_ids: list[int]) -> dict:
         """链路自己跑一个批次(CHAIN 型必须实现):立即返回批次的 batch_id 与
         progress 地址,实际工作在后台线程里进行。"""
         raise NotImplementedError(f"acquire chain {self.NAME!r} does not implement run_batch()")

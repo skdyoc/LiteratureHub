@@ -2,11 +2,12 @@
 user's data lives, and the start-up order start.bat established.
 
 These tests never touch the real data folder: the frozen ones point
-sys.executable at tmp_path, the rest build a throw-away config.
+sys.executable at tmp_path, the rest build a throw-away config and a fake
+bootstrap context.  HTML frontend removed in 2.0-b1: --ui only accepts
+app|none, --no-browser means serve-only, missing PySide6 has no fallback.
 """
 from __future__ import annotations
 
-import contextlib
 import http.server
 import json
 import os
@@ -17,10 +18,11 @@ import sys
 import textwrap
 import threading
 import time
+import types
 
 import pytest
 
-from lithub import config, desktop, settings
+from lithub import config, desktop
 
 
 def _freeze(monkeypatch, exe) -> None:
@@ -29,6 +31,24 @@ def _freeze(monkeypatch, exe) -> None:
     monkeypatch.setattr(sys, "_MEIPASS", str(exe.parent / "_internal"),
                         raising=False)
     monkeypatch.setattr(sys, "executable", str(exe))
+
+
+def _fake_ctx(cfg, *, token="tok"):
+    class _Owner:
+        def token(self, role):
+            return token
+
+    class _Ctx:
+        def __init__(self):
+            self.cfg = cfg
+            self.db = object()
+            self.owner = _Owner()
+            self.closed = 0
+            self.lock = None
+
+        def close(self):
+            self.closed += 1
+    return _Ctx()
 
 
 # ---- where things live ------------------------------------------------------
@@ -45,12 +65,34 @@ def test_frozen_data_root_is_the_exe_folder(tmp_path, monkeypatch):
     assert config.default_root() == exe.parent
 
 
-def test_frontend_stays_next_to_the_code_even_when_frozen(tmp_path, monkeypatch):
-    # the frontend is program code: it must NOT follow the data to the exe folder
-    assert config.web_dir() == config.PACKAGE_ROOT / "web"
-    _freeze(monkeypatch, tmp_path / "app" / "LiteratureHub.exe")
-    assert config.web_dir() == config.PACKAGE_ROOT / "web"
-    assert (config.web_dir() / "app.js").is_file()
+def test_desktop_data_root_flag_uses_isolated_root(tmp_path, monkeypatch, capsys):
+    from lithub.core import bootstrap as core_boot
+    root = tmp_path / "isolated-desktop-root"
+    root.mkdir()
+    calls = {}
+
+    class StopStartup(Exception):
+        pass
+
+    def fake_bootstrap(root_arg=None, **kw):
+        calls["root"] = root_arg
+        calls["kw"] = kw
+        raise StopStartup("stop after bootstrap")
+
+    monkeypatch.setattr(core_boot, "bootstrap", fake_bootstrap)
+    monkeypatch.setattr(desktop, "alive", lambda base: False)
+    monkeypatch.setattr(desktop, "_drop_proxy_env", lambda: [])
+    old_cwd = os.getcwd()
+    try:
+        rc = desktop.main(["--data-root", str(root), "--ui", "none"])
+    finally:
+        os.chdir(old_cwd)
+    captured = capsys.readouterr()
+    assert rc == 1 and "启动失败" in captured.err
+    assert "data folder :" in captured.out
+    assert str(root.resolve()) in captured.out
+    assert calls["root"] == root.resolve()
+    assert calls["kw"]["mode"] == "write"
 
 
 def test_frozen_first_use_copies_the_bundled_template_next_to_the_exe(tmp_path,
@@ -64,6 +106,11 @@ def test_frozen_first_use_copies_the_bundled_template_next_to_the_exe(tmp_path,
         .read_text(encoding="utf-8"))
     assert cfg.root == exe.parent.resolve()
     assert cfg.db_path() == exe.parent.resolve() / cfg.get("database.path")
+    # the removed HTML frontend/interface switches are not part of the config
+    assert cfg.get("app.open_last_library") is False
+    assert set(cfg.get("app") or {}) <= {
+        "host", "port", "manage_files", "pdf_reader", "open_last_library",
+        "_comment_manage", "_comment_pdf_reader"}
 
 
 def test_frozen_later_starts_keep_the_edited_config(tmp_path, monkeypatch):
@@ -78,8 +125,6 @@ def test_frozen_later_starts_keep_the_edited_config(tmp_path, monkeypatch):
 
 
 def test_an_explicit_root_is_never_redirected(tmp_path, monkeypatch):
-    # Config.load(some_dir) is how tools aim at another library: the caller's
-    # choice wins, frozen or not
     _freeze(monkeypatch, tmp_path / "app" / "LiteratureHub.exe")
     other = tmp_path / "elsewhere"
     assert config.Config.load(other).root == other.resolve()
@@ -92,8 +137,6 @@ def test_shell_proxy_variables_are_dropped(monkeypatch):
         monkeypatch.setenv(name, "http://127.0.0.1:9")
     monkeypatch.setenv("NO_PROXY", "localhost")
     cleared = desktop._drop_proxy_env()
-    # Windows env names are case-insensitive (os.environ keeps them upper-cased),
-    # so the six spellings collapse into three there - the effect is what counts
     assert cleared and set(cleared) <= set(desktop._PROXY_VARS)
     assert all(os.environ.get(name) is None for name in desktop._PROXY_VARS)
     assert os.environ["NO_PROXY"] == "localhost"      # not a proxy setting
@@ -112,7 +155,6 @@ def test_loopback_probe_is_not_routed_through_a_proxy(monkeypatch):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        # a dead proxy in the environment must not turn "running" into "off"
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
         assert desktop.alive(f"http://127.0.0.1:{srv.server_port}")
     finally:
@@ -123,138 +165,108 @@ def test_loopback_probe_is_not_routed_through_a_proxy(monkeypatch):
 
 # ---- start.bat step 4 / step 5 ----------------------------------------------
 
-def test_second_launch_only_opens_the_browser(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)             # main() chdirs into the data folder
+def test_serve_only_second_launch_returns_zero_and_opens_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "default_root", lambda: tmp_path)
     monkeypatch.setattr(desktop, "alive", lambda base: True)
-    opened = []
-    monkeypatch.setattr(desktop.webbrowser, "open",
-                        lambda url: opened.append(url))
-    port = config.Config.load(tmp_path).get("app.port")
+    monkeypatch.setattr(desktop, "_service_identity_matches",
+                        lambda base, root: True)
+    monkeypatch.setattr(desktop, "open_app_window",
+                        lambda *a, **k: pytest.fail("serve-only must not open a window"))
 
-    # --ui browser / --ui none keep the old behaviour: open the page, open nothing
-    assert desktop.main(["--ui", "browser"]) == 0
-    assert opened == [f"http://127.0.0.1:{port}/"]
     assert desktop.main(["--no-browser"]) == 0
     assert desktop.main(["--ui", "none"]) == 0
-    assert len(opened) == 1
-    assert not (tmp_path / "data").exists()    # the database was never touched
+    captured = capsys.readouterr().out
+    assert captured.count("already running") == 2
+    assert not (tmp_path / "data").exists()    # the data folder was never touched
 
 
 def test_second_launch_attaches_the_app_window_by_default(tmp_path, monkeypatch):
-    """app 窗口是默认界面(用户 2026-12-07 决定):服务已在运行时只开一个窗口附着上去,
-    不拥有那个服务;命令行 --ui 或配置里的「启动后打开哪个界面」都能改。"""
+    """app 窗口是唯一界面:服务已在运行时只开一个窗口附着上去,不拥有那个服务。"""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "default_root", lambda: tmp_path)
     monkeypatch.setattr(desktop, "alive", lambda base: True)
-    monkeypatch.setattr(desktop.webbrowser, "open", lambda url: pytest.fail("no browser"))
+    monkeypatch.setattr(desktop, "_service_identity_matches",
+                        lambda base, root: True)
+    monkeypatch.setattr(desktop, "_load_desktop_token", lambda root: "tok")
     attached = []
     monkeypatch.setattr(desktop, "open_app_window",
-                        lambda base, owns_service: attached.append((base, owns_service)) or (0, False))
-    port = config.Config.load(tmp_path).get("app.port")
+                        lambda base, owns_service, token=None, root=None:
+                        attached.append((base, owns_service, token)) or (0, False))
+    port = config.Config.load(tmp_path, write_local=False).get("app.port")
 
     assert desktop.main([]) == 0
-    assert attached == [(f"http://127.0.0.1:{port}", False)]
-    (tmp_path / "config").mkdir()
-    (tmp_path / "config" / "config.local.json").write_text(
-        '{"app": {"ui": "browser"}}', encoding="utf-8")
-    assert desktop.main(["--ui", "app"]) == 0              # the command line wins
-    assert len(attached) == 2
+    assert attached == [(f"http://127.0.0.1:{port}", False, "tok")]
+    attached.clear()
+    assert desktop.main(["--ui", "app"]) == 0
+    assert attached == [(f"http://127.0.0.1:{port}", False, "tok")]
 
 
-def test_the_app_window_needs_pyside6_and_asks_before_using_the_browser(tmp_path, monkeypatch, capsys):
-    """打不开 app 窗口时:说清原因,问用户这一次改不改用浏览器页面——没人回答
-    (不是交互终端)才退回浏览器。这是用户的取舍,程序不替他定。"""
+def test_html_ui_argument_is_rejected_with_a_clear_message(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "default_root", lambda: tmp_path)
+    assert desktop.main(["--ui", "browser"]) == 2
+    err = capsys.readouterr().err
+    assert "HTML 前端已移除" in err and "--ui none" in err
+    assert desktop.main(["--ui", "bogus"]) == 2
+    assert not (tmp_path / "data").exists()
+
+
+def test_the_app_window_needs_pyside6_and_never_falls_back_to_a_browser(tmp_path, monkeypatch, capsys):
+    """缺 PySide6:说清原因与修复办法,退出码 1;HTML 页面已移除,不再询问也不回退浏览器。"""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "default_root", lambda: tmp_path)
     monkeypatch.setattr(desktop, "alive", lambda base: False)
-    monkeypatch.setattr(desktop, "bootstrap", lambda cfg: 0)
+    cfg = config.Config.load(tmp_path, write_local=False)
+    fake_ctx = _fake_ctx(cfg)
+    import lithub.core.bootstrap as core_boot
+    monkeypatch.setattr(core_boot, "bootstrap", lambda *a, **k: fake_ctx)
+    monkeypatch.setattr(desktop, "bootstrap", lambda cfg, ctx=None: 0)
     monkeypatch.setattr(desktop, "_gui_available",
                         lambda: (False, "ModuleNotFoundError: No module named 'PySide6'"))
-    opened = []
-    monkeypatch.setattr(desktop.webbrowser, "open", lambda url: opened.append(url))
-    monkeypatch.setattr(desktop, "_serve_in_thread", lambda *a: pytest.fail("no window, no thread"))
-    monkeypatch.setattr(desktop, "_wait_for_service", lambda *a: True)
+    monkeypatch.setattr(desktop, "_serve_in_thread", lambda *a: pytest.fail("no window, no server"))
     monkeypatch.setattr(desktop, "open_app_window", lambda *a, **k: pytest.fail("no window"))
-    # the browser fallback would start the real service: stand-ins, never lithub.main
-    import types
-    import uvicorn
-    monkeypatch.setitem(sys.modules, "lithub.main", types.SimpleNamespace(app=object()))
-    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: 0)
+    monkeypatch.setattr("builtins.input",
+                        lambda *a, **k: pytest.fail("must not ask to use a browser"))
+    monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(isatty=lambda: False))
 
-    class _Ready:                       # an opener whose service answers at once
-        def open(self, url, timeout=2):
-            return contextlib.nullcontext()
-    monkeypatch.setattr(desktop, "_opener", lambda: _Ready())
-
-    answers = iter(["n"])
-    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
-    monkeypatch.setattr(desktop.sys.stdin, "isatty", lambda: True)
-    assert desktop.main([]) == 1                        # the user said no: no browser either
-    assert opened == [] and "打不开 app 窗口" in capsys.readouterr().out
-
-    class _NoTty:
-        def isatty(self):
-            return False
-    monkeypatch.setattr(desktop.sys, "stdin", _NoTty())
-    assert desktop.main([]) == 0
-    assert "改用浏览器页面打开" in capsys.readouterr().out
-    for _ in range(100):                                # the browser opener runs in its own thread
-        if len(opened) == 1:
-            break
-        time.sleep(0.05)
-    assert len(opened) == 1                             # nobody to ask: the browser page, with a warning
-
-
-def test_the_interface_setting_is_validated(tmp_path):
-    sw = settings.builtin("app.ui")
-    assert sw is not None and sw.restart and sw.default == "app"
-    cfg = config.Config.load(tmp_path)
-    assert desktop._ui_choice(cfg) == "app"
-    assert desktop._ui_choice(cfg, "browser") == "browser"   # the command line wins
-    (tmp_path / "config").mkdir()
-    (tmp_path / "config" / "config.local.json").write_text(
-        '{"app": {"ui": "浏览器"}}', encoding="utf-8")
-    assert desktop._ui_choice(config.Config.load(tmp_path)) == "app"   # a bad value: the default
+    assert desktop.main([]) == 1
+    out = capsys.readouterr()
+    assert "打不开 app 窗口" in out.err
+    assert "HTML 前端已移除" in out.err
+    assert "pip install -r requirements.txt" in out.err
+    assert fake_ctx.closed >= 1               # context/lock released on failure
 
 
 def test_selftest_reports_every_component(client, capsys, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)             # the data-folder probe writes here
-    monkeypatch.setattr(config, "default_root", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
     import lithub.main as m
     pytest.importorskip("pymupdf")
 
     code = desktop.selftest(m.cfg)
     out = capsys.readouterr().out
-    for label in ("sqlite", "pdf", "web", "app", "gui", "data", "browser", "port"):
+    for label in ("sqlite", "pdf", "api", "gui", "data", "browser", "port"):
         assert re.search(rf"^\s+{label}\s+(ok|FAIL|--)", out, re.M), out
-    # the desktop line says what it found (PySide6 / Qt versions) - and what it had to put right
-    # before Qt could be loaded, when anything had to be (never a bare "ok")
+    assert not re.search(r"^\s+app\s", out, re.M)       # removed frontend check
     assert re.search(r"^\s+gui\s+ok\s+PySide6 [\d.]+ / Qt [\d.]+", out, re.M), out
-    # a runtime file that could not be put in the process is named, with its reason - never
-    # silently skipped (the frozen bundle ships fewer of them, and their dependencies can be missing)
     from lithub.app import qtsetup
-    monkeypatch.setattr(qtsetup, "_unloaded_runtime", [("msvcp140_1.dll", "[WinError 126] 找不到指定的模块。")])
+    monkeypatch.setattr(qtsetup, "_unloaded_runtime",
+                        [("msvcp140_1.dll", "[WinError 126] 找不到指定的模块。")])
     capsys.readouterr()
     assert desktop.selftest(m.cfg) == 0
     out = capsys.readouterr().out
-    assert "先加载了 PySide6 自带的 VC++ 运行库" in out       # the part that went in is still counted
+    assert "先加载了 PySide6 自带的 VC++ 运行库" in out
     assert "没能放进进程:msvcp140_1.dll([WinError 126] 找不到指定的模块。)" in out, out
-    # the exit code follows what was reported - and nothing fails on this setup
-    assert code == (1 if re.search(r"^\s+\S+\s+FAIL", out, re.M) else 0)
     assert code == 0, out
 
 
 def test_selftest_in_a_fresh_process_survives_the_pdf_check(tmp_path):
     """The real order of `LiteratureHub.exe --selftest`, in a NEW process: PyMuPDF gets used (the
-    pdf line) before Qt is ever imported (the gui line). On an Anaconda-based Python that order
-    brought an old VC++ runtime into the process first, and importing Qt then died with an
-    access violation (2026-12-08: exit code 0xC0000005, the report still sitting unflushed in the
-    pipe). `import lithub` now puts PySide6's own runtime in first - this is the regression test
-    for that, because inside the pytest process Qt is imported long before this file runs."""
-    data = tmp_path / "data root"                # a space in the name, as real folders have
+    pdf line) before Qt is ever imported (the gui line); `import lithub` preloads PySide6's own
+    runtime first.  Must not create data/ or a lock file - only config/ is expected."""
+    data = tmp_path / "data root"
     (data / "config").mkdir(parents=True)
-    with socket.socket() as s:                   # never the configured port: a real service may own it
+    with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     (data / "config" / "config.local.json").write_text(
@@ -264,10 +276,10 @@ def test_selftest_in_a_fresh_process_survives_the_pdf_check(tmp_path):
         import os, pathlib, sys
         root, project = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
         sys.path.insert(0, str(project))
-        import lithub                          # the runtime preload happens here, before anything else
+        import lithub
         import lithub.config as config
-        config.default_root = lambda: root     # never the real data folder
-        os.chdir(root)                         # as lithub.desktop.main does
+        config.default_root = lambda: root
+        os.chdir(root)
         import lithub.desktop as desktop
         raise SystemExit(desktop.selftest(config.Config.load()))
     '''), encoding="utf-8")
@@ -281,27 +293,27 @@ def test_selftest_in_a_fresh_process_survives_the_pdf_check(tmp_path):
                                + out + r.stderr.decode("utf-8", "replace")[-1500:])
     assert "all checks passed" in out and re.search(r"^\s+gui\s+ok\s+PySide6 .*/ Qt ", out, re.M), out
     left = sorted(p.name for p in data.iterdir())
-    assert left == ["config", "data"], left      # config, the database lithub.main opened - no probe file
+    assert left == ["config"], left
 
 
 def test_closing_the_window_waits_for_the_services_own_shutdown(tmp_path, monkeypatch, capsys):
-    """POST /api/shutdown does not merely stop serving: it cancels the batches, closes the dedicated
-    Chrome (1.5 s later) and then ends the process. The app window's close sends that request, so
-    lithub.desktop has to wait for the sequence instead of returning at once (2026-12-08: returning
-    0.3 s after the click cut it off, and a batch's browser window stayed open on the desktop)."""
+    """POST /api/shutdown stops serving, cancels batches, closes dedicated Chrome and exits.
+    The app window's close sends that request, so desktop waits for the sequence and always
+    closes the context (DB + write lock)."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "default_root", lambda: tmp_path)
     monkeypatch.setattr(desktop, "alive", lambda base: False)
-    monkeypatch.setattr(desktop, "bootstrap", lambda cfg: 0)
+    monkeypatch.setattr(desktop, "bootstrap", lambda cfg, ctx=None: 0)
     monkeypatch.setattr(desktop, "_gui_available", lambda: (True, ""))
     monkeypatch.setattr(desktop, "_wait_for_service", lambda *a: True)
-    import types
-    monkeypatch.setitem(sys.modules, "lithub.main", types.SimpleNamespace(app=object()))   # never the real one
+    monkeypatch.setattr(desktop, "_service_identity_matches", lambda base, root: True)
+    cfg = config.Config.load(tmp_path, write_local=False)
+    ctx = _fake_ctx(cfg)
+    import lithub.core.bootstrap as core_boot
+    monkeypatch.setattr(core_boot, "bootstrap", lambda *a, **k: ctx)
+    monkeypatch.setitem(sys.modules, "lithub.main", types.SimpleNamespace(app=object()))
 
     class Thread:
-        """The server thread: it ends "the process" (stops being alive) `delay` seconds after it
-        was started - that is the shutdown sequence finishing - or when the backstop joins it."""
-
         def __init__(self, delay):
             self.done = threading.Event()
             self.timer = threading.Timer(delay, self.done.set)
@@ -312,7 +324,7 @@ def test_closing_the_window_waits_for_the_services_own_shutdown(tmp_path, monkey
             return not self.done.is_set()
 
         def join(self, timeout=None):
-            if not self.done.is_set() and timeout == 8:      # the backstop: it stops when told to
+            if not self.done.is_set() and timeout == 8:
                 self.done.set()
             self.done.wait(timeout)
     made = {}
@@ -323,48 +335,53 @@ def test_closing_the_window_waits_for_the_services_own_shutdown(tmp_path, monkey
         return made["server"], made["thread"]
     monkeypatch.setattr(desktop, "_serve_in_thread", serve)
 
-    # the window said it asked the service to stop: wait for that to finish, never use the backstop
     made["delay"] = 0.8
     monkeypatch.setattr(desktop, "open_app_window",
-                        lambda base, owns_service: made.setdefault("asked", []).append((base, owns_service)) or (0, True))
+                        lambda base, owns_service, token=None, root=None:
+                        made.setdefault("asked", []).append((base, owns_service, token)) or (0, True))
     started = time.time()
     assert desktop.main([]) == 0
-    assert made["asked"] == [(f"http://127.0.0.1:{config.Config.load(tmp_path).get('app.port')}", True)]
+    port = cfg.get("app.port")
+    assert made["asked"] == [(f"http://127.0.0.1:{port}", True, "tok")]
     assert time.time() - started >= 0.7 and not made["thread"].is_alive()
-    assert made["server"].should_exit is False                 # the sequence ran to its own end
+    assert made["server"].should_exit is False
     assert "WARN" not in capsys.readouterr().out
+    assert ctx.closed == 1
 
-    # the window closed WITHOUT asking (the request failed on the way): the backstop, at once
     made["delay"] = 60
-    monkeypatch.setattr(desktop, "open_app_window", lambda base, owns_service: (3, False))
+    ctx2 = _fake_ctx(cfg)
+    monkeypatch.setattr(core_boot, "bootstrap", lambda *a, **k: ctx2)
+    monkeypatch.setattr(desktop, "open_app_window",
+                        lambda base, owns_service, token=None, root=None: (3, False))
     started = time.time()
-    assert desktop.main([]) == 3                              # the window's own exit code either way
+    assert desktop.main([]) == 3
     assert time.time() - started < 5 and made["server"].should_exit is True and not made["thread"].is_alive()
     assert "the window closed without stopping the service - stopping it now" in capsys.readouterr().out
-    made["thread"].timer.cancel()                             # leave no timer thread behind either
+    assert ctx2.closed == 1
+    made["thread"].timer.cancel()
 
 
 def test_bootstrap_imports_the_default_root_once(tmp_path, papers_root):
+    from conftest import open_test_db
+
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "config.local.json").write_text(json.dumps(
         {"database": {"path": "lib.db"},
          "library": {"default_root": str(papers_root)}}), encoding="utf-8")
     cfg = config.Config.load(tmp_path)
-    from lithub.db import Database
 
     assert desktop.bootstrap(cfg) == 0
-    db = Database(tmp_path / "lib.db")
+    db = open_test_db(tmp_path / "lib.db", root=tmp_path)
     try:
         assert db.stats()["papers"] == 3
         before = db.stats()
     finally:
         db.close()
 
-    # a later start finds the papers and imports nothing again
     (papers_root / "2021_Pdf_only_paper_no_md" / "full.md").write_text(
         "added later", encoding="utf-8")
     assert desktop.bootstrap(cfg) == 0
-    db = Database(tmp_path / "lib.db")
+    db = open_test_db(tmp_path / "lib.db", root=tmp_path)
     try:
         assert db.stats() == before
     finally:

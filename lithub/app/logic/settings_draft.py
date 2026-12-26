@@ -1,4 +1,4 @@
-"""「设置」窗口的草稿模型(与 web/app.js 的 ``Settings`` 对象一一对应)。
+"""「设置」窗口的草稿模型。
 
 改动先留在窗口里(草稿),点「应用 / 保存」才写回服务端:
 
@@ -25,7 +25,7 @@ def _js_number(x: float) -> str:
 def st_same(a: Any, b: Any) -> bool:
     """两个取值在界面上算不算一样(bool / 数字 / 文本 / 列表 / 对象)。
 
-    与页面的 ``stSame`` 同一套规则:数字与数字样式的文本按字符串比(表单里读回来的
+    同一套规则:数字与数字样式的文本按字符串比(表单里读回来的
     "90" 与配置里的 90 是一回事),列表 / 对象按 JSON 比。"""
     if a is None or b is None:
         return a is b and a is None           # JS: null only equals null

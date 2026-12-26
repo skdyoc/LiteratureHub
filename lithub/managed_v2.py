@@ -1,10 +1,17 @@
-"""Phase-7b managed library v2: title-named PDFs/MDs, long paths, idempotent.
+"""Managed library compatibility layer.
 
-Key change from v1: PDFs go to data/library/{title}.pdf (flat),
-MDs go to data/mineru/{title}.md. Title-based naming throughout.
+2.0 (schema v2, ``db.is_v2``): content is stored by AssetStore as immutable
+``data/library/{asset_id}.pdf`` / ``data/mineru/{asset_id}.md`` with
+``{asset_id}_images/``; titles are display-only metadata and existing files
+stay where they were.  The helpers here delegate to AssetStore / active
+``paper_assets`` links and never rename a file after a title edit.
+
+Legacy v1 (unmigrated database): the phase-7b/8 title-named copy behaviour is
+kept below until the explicit backup-first migration is run.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import threading
@@ -47,19 +54,18 @@ def _root_canonical(path: Path) -> str:
 
 
 def _to_long_path(path_str: str) -> str:
-    if path_str.startswith(_LP_PREFIX) or path_str.startswith(_UNC_LP_PREFIX):
-        return path_str
-    if path_str.startswith("\\\\"):
-        return _UNC_LP_PREFIX + path_str[2:]
-    return _LP_PREFIX + path_str
+    from . import pathnorm
+    return pathnorm.add_long_prefix(path_str)
 
 
 def _sanitize_filename(title: str, fallback: str) -> str:
+    from . import pathnorm
     t = (title or "").strip() or (fallback or "").strip() or "untitled"
     t = re.sub(r'[<>:"/\\|?*]', "_", t)
     t = t.strip(" .")
     t = re.sub(r"[_\s]{2,}", "_", t)
-    return t[:_MAX_FILENAME] or "untitled"
+    t = pathnorm.truncate_utf16(t, _MAX_FILENAME)
+    return t or "untitled"
 
 
 def _unique_name(directory: Path, base: str, ext: str) -> Path:
@@ -72,28 +78,21 @@ def _unique_name(directory: Path, base: str, ext: str) -> Path:
 
 
 def _safe_path(directory: Path, filename: str) -> Path:
+    from . import pathnorm
     full = str(directory / filename)
-    if len(full) > _LONG_THRESHOLD:
-        lp = _to_long_path(full)
-        lp_cmp = lp
-        if lp.lower().startswith(_UNC_LP_PREFIX.lower()):
-            lp_cmp = "\\\\" + lp[len(_UNC_LP_PREFIX):]
-        elif lp.lower().startswith(_LP_PREFIX.lower()):
-            lp_cmp = lp[len(_LP_PREFIX):]
-        dir_canon = _root_canonical(directory)
-        if not lp_cmp.lower().startswith(dir_canon.lower()):
-            raise ValueError(f"path escapes root: {filename}")
-        return Path(lp)
     p = directory / filename
     try:
-        resolved = p.resolve()
+        pathnorm.ensure_within(directory, p)
+    except pathnorm.PathValidationError as e:
+        raise ValueError(f"path escapes root: {filename}") from e
+    if len(full) > _LONG_THRESHOLD:
+        return Path(pathnorm.add_long_prefix(full))
+    try:
+        return p.resolve()
     except OSError:
         # resolve() can fail on transient SMB states; the filename is
         # sanitized already, so the joined path is safe to use
         return p
-    if not resolved.is_relative_to(directory.resolve()):
-        raise ValueError(f"path escapes root: {filename}")
-    return resolved
 
 
 def library_root(cfg: Config) -> Path:
@@ -114,9 +113,36 @@ def _paper_title(db: Database, paper_id: int) -> tuple[str, str]:
     return title, fallback
 
 
+def _v2_asset_path(cfg: Config, db: Database, paper_id: int,
+                   kind: str) -> Path | None:
+    """Current active asset path for a paper/kind (schema v2)."""
+    rows = db._conn.execute(
+        "SELECT a.* FROM paper_assets pa JOIN assets a ON a.asset_id=pa.asset_id "
+        "WHERE pa.paper_id=? AND a.kind=? AND pa.status<>'superseded' "
+        "ORDER BY CASE pa.role WHEN 'primary' THEN 0 ELSE 1 END, pa.link_id",
+        (paper_id, kind)).fetchall()
+    from .asset_store import AssetStore
+    store = AssetStore(cfg, db)
+    for row in rows:
+        p = store.resolve_asset_path(dict(row), mapped=False)
+        if p:
+            return p
+    return None
+
+
 def _managed_pdf_path(cfg: Config, db: Database, paper_id: int) -> Path | None:
-    if not db.get_file(paper_id, "pdf"):
+    if db.is_v2:
+        return _v2_asset_path(cfg, db, paper_id, "pdf")
+    row = db.get_file(paper_id, "pdf")
+    if not row:
         return None
+    explicit = row["managed_name"] if "managed_name" in row.keys() else None
+    if not explicit and Path(row["path"]).parent.resolve() == library_root(cfg).resolve():
+        explicit = Path(row["path"]).name
+    if explicit:
+        p = _safe_path(library_root(cfg), Path(explicit).name)
+        if p.is_file():
+            return p
     title, fallback = _paper_title(db, paper_id)
     filename = _sanitize_filename(title, fallback) + ".pdf"
     d = library_root(cfg)
@@ -125,8 +151,18 @@ def _managed_pdf_path(cfg: Config, db: Database, paper_id: int) -> Path | None:
 
 
 def _managed_md_path(cfg: Config, db: Database, paper_id: int) -> Path | None:
-    if not db.get_file(paper_id, "md"):
+    if db.is_v2:
+        return _v2_asset_path(cfg, db, paper_id, "md")
+    row = db.get_file(paper_id, "md")
+    if not row:
         return None
+    explicit = row["managed_name"] if "managed_name" in row.keys() else None
+    if not explicit and Path(row["path"]).parent.resolve() == mineru_root(cfg).resolve():
+        explicit = Path(row["path"]).name
+    if explicit:
+        p = _safe_path(mineru_root(cfg), Path(explicit).name)
+        if p.is_file():
+            return p
     title, fallback = _paper_title(db, paper_id)
     filename = _sanitize_filename(title, fallback) + ".md"
     d = mineru_root(cfg)
@@ -172,55 +208,40 @@ def _family_exists(directory: Path, stem: str, ext: str) -> bool:
 
 
 def migrate_paper(cfg: Config, db: Database, paper_id: int) -> dict:
-    """Copy PDF→data/library/{title}.pdf, MD→data/mineru/{title}.md.
-    Pure disk operation: NO file-row changes (managed copies are mirrors,
-    not separate DB entities — _resolve_file checks managed path first).
+    """Copy external PDF/Markdown and component assets into managed v2 storage."""
+    result = {"paper_id": int(paper_id), "pdf": None, "md": None,
+              "images_copied": 0, "components_copied": 0, "errors": []}
+    if db.is_v2:
+        from .asset_store import AssetStore
+        return AssetStore(cfg, db, root=cfg.root).adopt_paper_assets(paper_id)
 
-    One managed copy per title family: duplicate paper rows sharing a
-    (sanitized) title — multi-version imports pending phase-2 merge — do
-    NOT each get a -N variant. The first row lands under the plain name;
-    siblings are skipped (skipped_family). Their originals stay in the
-    read-only tree; version_conflicts keeps working off the source rows."""
-    result = {"paper_id": paper_id, "pdf": None, "md": None}
-
-    # PDF
-    pf = db.get_file(paper_id, "pdf")
-    if pf:
+    # Legacy v1 path remains compatible with the old managed mirror.
+    for kind in ("pdf", "md"):
+        pf = db.get_file(paper_id, kind)
+        if not pf:
+            continue
         src = _resolve_src(cfg, pf["path"])
         if src:
-            d = library_root(cfg)
+            d = library_root(cfg) if kind == "pdf" else mineru_root(cfg)
             d.mkdir(parents=True, exist_ok=True)
             stem = title_stem(db, paper_id)
-            if _family_sha_hit(d, stem, ".pdf", pf["sha256"]):
-                result["pdf"] = "skipped_same"
-            elif _family_exists(d, stem, ".pdf"):
-                result["pdf"] = "skipped_family"
+            ext = ".pdf" if kind == "pdf" else ".md"
+            if _family_sha_hit(d, stem, ext, pf["sha256"]):
+                result[kind] = "skipped_same"
+            elif _family_exists(d, stem, ext):
+                result[kind] = "skipped_family"
+                with db.tx() as c:
+                    c.execute("UPDATE files SET managed_name=? WHERE paper_id=? AND kind=?",
+                              (next(Path(x).name for x in __import__('glob').glob(str(d / (stem + "*" + ext)))), paper_id, kind))
             else:
-                dst = _safe_path(d, stem + ".pdf")
+                dst = _safe_path(d, stem + ext)
                 shutil.copyfile(str(src), str(dst))
-                result["pdf"] = "copied"
+                with db.tx() as c:
+                    c.execute("UPDATE files SET managed_name=? WHERE paper_id=? AND kind=?",
+                              (dst.name, paper_id, kind))
+                result[kind] = "copied"
         else:
-            result["pdf"] = "source_missing"
-
-    # MD
-    mf = db.get_file(paper_id, "md")
-    if mf:
-        src = _resolve_src(cfg, mf["path"])
-        if src:
-            d = mineru_root(cfg)
-            d.mkdir(parents=True, exist_ok=True)
-            stem = title_stem(db, paper_id)
-            if _family_sha_hit(d, stem, ".md", mf["sha256"]):
-                result["md"] = "skipped_same"
-            elif _family_exists(d, stem, ".md"):
-                result["md"] = "skipped_family"
-            else:
-                dst = _safe_path(d, stem + ".md")
-                shutil.copyfile(str(src), str(dst))
-                result["md"] = "copied"
-        else:
-            result["md"] = "source_missing"
-
+            result[kind] = "source_missing"
     return result
 
 
@@ -261,10 +282,142 @@ def migrate_all(cfg: Config, db: Database) -> dict:
 
 def purge_managed(cfg: Config, db: Database, paper_id: int) -> dict:
     """Delete managed copies (title-named pdf + md)."""
+    if db.is_v2:
+        from .asset_store import AssetStore
+        from . import indexing, pathnorm
+
+        store = AssetStore(cfg, db)
+        managed_roots = [library_root(cfg), mineru_root(cfg)]
+        asset_ids: set[str] = set()
+        for r in db._conn.execute(
+                "SELECT asset_id FROM paper_assets WHERE paper_id=?", (paper_id,)):
+            asset_ids.add(str(r["asset_id"]))
+        # include components of those assets (e.g. MD child images), recursively
+        changed = True
+        while changed:
+            changed = False
+            for aid in list(asset_ids):
+                for r in db._conn.execute(
+                        "SELECT child_asset_id FROM asset_components "
+                        "WHERE parent_asset_id=?", (aid,)):
+                    child = str(r["child_asset_id"])
+                    if child not in asset_ids:
+                        asset_ids.add(child)
+                        changed = True
+
+        # Resolve a deletable managed path for each candidate first.
+        path_by_aid: dict[str, Path] = {}
+        rows_by_aid: dict[str, dict] = {}
+        for aid in sorted(asset_ids):
+            row = db._conn.execute("SELECT * FROM assets WHERE asset_id=?",
+                                   (aid,)).fetchone()
+            if not row:
+                continue
+            row_d = dict(row)
+            p = store.resolve_asset_path(row_d, mapped=False)
+            if not p:
+                continue
+            inside = None
+            for root in managed_roots:
+                try:
+                    pathnorm.ensure_within(root, p)
+                    inside = root
+                    break
+                except pathnorm.PathValidationError:
+                    continue
+            if inside is None:
+                continue  # originals/external sources are never touched
+            path_by_aid[aid] = p
+            rows_by_aid[aid] = row_d
+
+        deletable: set[str] = set(path_by_aid)
+        protected: set[str] = set()
+        # 1) never delete an asset still referenced by another paper/link
+        for aid in list(deletable):
+            try:
+                refs = db._conn.execute(
+                    "SELECT COUNT(*) FROM paper_assets WHERE asset_id=? AND paper_id<>?",
+                    (aid, paper_id)).fetchone()[0]
+            except Exception:
+                refs = 1
+            if refs:
+                protected.add(aid)
+                deletable.discard(aid)
+        # 2) a child asset (e.g. MD image) must survive whenever any parent
+        # asset survives (shared MD asset, parent outside candidates, or a
+        # parent whose file could not be purged).  Propagate until stable.
+        changed = True
+        while changed:
+            changed = False
+            for aid in sorted(list(deletable)):
+                parents = [str(r[0]) for r in db._conn.execute(
+                    "SELECT DISTINCT parent_asset_id FROM asset_components "
+                    "WHERE child_asset_id=?", (aid,))]
+                if any(par not in deletable for par in parents):
+                    protected.add(aid)
+                    deletable.discard(aid)
+                    changed = True
+
+        removed = 0
+        removed_assets: list[str] = []
+        removed_md_assets: list[str] = []
+        # Delete parents before children; if a parent cannot be removed, keep
+        # its children on disk instead of orphaning them.
+        pending = set(deletable)
+        while pending:
+            progressed = False
+            for aid in sorted(pending):
+                parents = [str(r[0]) for r in db._conn.execute(
+                    "SELECT DISTINCT parent_asset_id FROM asset_components "
+                    "WHERE child_asset_id=?", (aid,))]
+                if any(par in deletable and par not in removed_assets
+                       for par in parents):
+                    continue  # wait for / follow its parent
+                pending.discard(aid)
+                try:
+                    pathnorm.maybe_long_path(path_by_aid[aid]).unlink()
+                except OSError:
+                    continue  # parent failure keeps children pending/skipped
+                removed += 1
+                removed_assets.append(aid)
+                if rows_by_aid[aid].get("kind") == "md":
+                    removed_md_assets.append(aid)
+                progressed = True
+            if not progressed:
+                break
+
+        from .db import now as _now
+        with db.tx() as c:
+            ts = _now()
+            for aid in removed_assets:
+                c.execute("UPDATE assets SET status='missing', updated_at=? "
+                          "WHERE asset_id=?", (ts, aid))
+                indexing.set_asset_index_state_in_tx(
+                    c, aid, state="missing", indexed_sha256=None,
+                    error="managed copy purged", ts=ts)
+            # legacy view compatibility: old purge cleared files.managed
+            c.execute("UPDATE files_legacy SET managed=0 WHERE paper_id=?",
+                      (paper_id,))
+        # Rebuild derived paper index state through the asset fan-out (all
+        # linked search-enabled papers, each in its own transaction).  The
+        # old FTS body is preserved and body_status becomes stale/error.
+        for aid in removed_md_assets:
+            try:
+                db.rebuild_papers_for_asset(aid, cfg=cfg, root=cfg.root)
+            except Exception:
+                pass
+        return {"paper_id": paper_id, "files_removed": removed,
+                "assets_missing": sorted(removed_assets),
+                "assets_protected": sorted(protected)}
     removed = 0
     for path in (_managed_pdf_path(cfg, db, paper_id),
                  _managed_md_path(cfg, db, paper_id)):
         if path and path.is_file():
+            refs = db._conn.execute(
+                "SELECT COUNT(*) FROM files WHERE kind=? AND managed_name=? AND paper_id<>?",
+                ("pdf" if path.suffix.lower()==".pdf" else "md", path.name, paper_id)).fetchone()[0]
+            if refs:
+                continue
             try:
                 path.unlink()
                 removed += 1
@@ -288,6 +441,18 @@ def land_pdf(cfg: Config, db: Database, paper_id: int, src: Path) -> Path:
 
     This is the file's PRIMARY location (the row in `files` points here),
     not a mirror — phase-8 rule: every pdf ends up title-named."""
+    if db.is_v2:
+        from .asset_store import AssetStore, state_aware_call
+        sha = sha256_of(Path(src))
+        store = AssetStore(cfg, db)
+        base_key = f"compat-land:{paper_id}:{sha}"
+        res = state_aware_call(
+            db, paper_id, "pdf", base_key,
+            lambda ik: store.redownload(
+                paper_id=paper_id, source_path=Path(src),
+                filename=Path(src).name, source_ref="compat-land",
+                idempotency_key=ik, caller_id="managed_v2-compat"))
+        return Path(str(res.get("origin_path") or res.get("path")))
     d = library_root(cfg)
     d.mkdir(parents=True, exist_ok=True)
     filename = title_stem(db, paper_id) + ".pdf"
@@ -327,6 +492,41 @@ def land_mineru_artifacts(cfg: Config, db: Database, paper_id: int,
     The global lock serialises concurrent batches landing papers with the
     SAME title (duplicate papers) - without it, two workers race on
     {title}.md / {title}_images/ and one dies with WinError 2."""
+    if db.is_v2:
+        from .asset_store import AssetStore, state_aware_call
+        from .db import now as _now
+        src_md = Path(src_md)
+        md_text = src_md.read_text(encoding="utf-8", errors="replace")
+        imgs = {}
+        for img in images or []:
+            p = Path(img)
+            if p.is_file():
+                imgs[f"images/{p.name}"] = p
+        md_sha = sha256_of(src_md)
+        img_sig = hashlib.sha256("\n".join(
+            f"{rel}:{sha256_of(p)}" for rel, p in sorted(imgs.items())
+        ).encode("utf-8")).hexdigest()
+        store = AssetStore(cfg, db)
+        base_key = f"compat-mineru:{paper_id}:{md_sha}:{img_sig}"
+        res = state_aware_call(
+            db, paper_id, "md", base_key,
+            lambda ik: store.md_reconvert(
+                paper_id=paper_id, md_text=md_text, images=imgs,
+                source="mineru", idempotency_key=ik,
+                caller_id="managed_v2-compat"))
+        md_path = Path(str(res.get("origin_path") or res.get("path")))
+        if len(str(md_path)) > _LONG_THRESHOLD:
+            md_path = Path(_to_long_path(str(md_path)))
+        img_dir = None
+        if res.get("images"):
+            img_dir = mineru_root(cfg) / f"{res['md_asset_id']}_images"
+            if len(str(img_dir)) > _LONG_THRESHOLD:
+                img_dir = Path(_to_long_path(str(img_dir)))
+        return {"md_path": md_path, "image_dir": img_dir,
+                "images": int(res.get("images") or 0),
+                "asset_id": res.get("md_asset_id"),
+                "link_id": res.get("link_id"),
+                "components": res.get("components") or []}
     with _LAND_LOCK:
         return _land_mineru_artifacts_locked(cfg, db, paper_id, src_md, images)
 
@@ -366,8 +566,46 @@ def _land_mineru_artifacts_locked(cfg: Config, db: Database, paper_id: int,
 
 def verify_library(cfg: Config, db: Database) -> dict:
     """Consistency check: every paper with pdf/md must have its title-named
-    copy on disk (or its original source path still resolvable)."""
+    copy on disk (or its original source path still resolvable).
+
+    Schema v2 runs the full read-only check (all assets incl. images,
+    existence/size/sha256, asset_index_state, FTS reconciliation, orphan
+    references, legacy view mapping) and keeps the legacy summary keys.
+    """
     papers = db.list_papers(sort="id")
+    if db.is_v2:
+        from . import maintenance
+        with db._lock:
+            rep = maintenance.verify_library_connection(
+                db._conn, root=cfg.root, cfg=cfg, mode="full")
+        stats = {
+            "papers": len(papers),
+            "missing_pdf": rep.get("missing_pdf", 0),
+            "missing_md": rep.get("missing_md", 0),
+            "missing_assets": rep.get("missing_assets", 0),
+            "missing_images": rep.get("missing_images", 0),
+            "missing_pdf_ids": rep.get("missing_pdf_ids", []),
+            "missing_md_ids": rep.get("missing_md_ids", []),
+            "missing_asset_ids": rep.get("missing_asset_ids", [])[:50],
+            "missing_image_ids": rep.get("missing_image_ids", [])[:50],
+            "ok": bool(rep.get("ok")),
+            "errors": rep.get("errors", [])[:50],
+            "error_count": len(rep.get("errors", [])),
+            "warnings": rep.get("warnings", [])[:50],
+            "warning_count": len(rep.get("warnings", [])),
+            "index_counts": rep.get("index_counts", {}),
+            "fts_errors": rep.get("fts_errors", 0),
+            "legacy": rep.get("legacy", {}),
+            "schema_version": rep.get("schema_version"),
+        }
+        db.create_job(
+            "library_verify", None, "done",
+            f"papers={stats['papers']} missing_pdf={stats['missing_pdf']} "
+            f"missing_md={stats['missing_md']} "
+            f"missing_assets={stats['missing_assets']} "
+            f"missing_images={stats['missing_images']} "
+            f"errors={stats['error_count']}")
+        return stats
     missing_pdf, missing_md = [], []
     for p in papers:
         pf = db.get_file(p["id"], "pdf")

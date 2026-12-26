@@ -11,7 +11,8 @@ def _import(client, papers_root, enrich=False):
 
 def test_index_and_stats(client, papers_root):
     r = client.get("/")
-    assert r.status_code == 200 and b"LiteratureHub" in r.content
+    assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+    assert b"<html" not in r.content.lower()
     data = _import(client, papers_root)
     assert len(data["papers"]) == 3
     s = client.get("/api/stats").json()
@@ -102,7 +103,7 @@ def test_convert_mineru_not_configured_is_honest(client, papers_root, monkeypatc
     pid = next(p["id"] for p in papers if p["md_status"] != "available")
     r = client.post(f"/api/convert/{pid}")
     assert r.status_code == 501, r.text
-    assert "not configured" in r.json()["detail"].lower()
+    assert "not configured" in r.json()["error"]["message"].lower()
     jobs = client.get("/api/jobs").json()
     assert jobs[0]["kind"] == "convert_md" and jobs[0]["status"] == "not_configured"
 
@@ -127,7 +128,7 @@ def test_external_search_elsevier_not_configured_is_honest(client, monkeypatch):
     monkeypatch.setattr(els, "_key_from_file", _no_key)
     r = client.post("/api/search/external", json={"query": "catalyst"})
     assert r.status_code == 501
-    assert "elsevier" in r.json()["detail"].lower()
+    assert "elsevier" in r.json()["error"]["message"].lower()
 
 
 def test_delete_removes_row_keeps_files(client, papers_root, db):

@@ -23,9 +23,9 @@ def _make_paper_with_pdf(client, tmp_path, title="A Study of Wake Effects"):
     return entry["paper_id"]
 
 
-def test_upload_lands_title_named(client, tmp_path):
-    """Uploaded pdfs must land at data/library/{title}.pdf, flat, and the
-    files row must point at that path (phase-8 §1.1)."""
+def test_upload_lands_asset_id_named(client, tmp_path):
+    """Uploaded pdfs use content-addressed data/library/{asset_id}.pdf (2.0),
+    flat, and the files record points at that path."""
     pid = _make_paper_with_pdf(client, tmp_path)
     lib = tmp_path / "data" / "library"
     pdfs = list(lib.glob("*.pdf"))
@@ -33,24 +33,42 @@ def test_upload_lands_title_named(client, tmp_path):
     row = client.get(f"/api/papers/{pid}").json()
     f = next(x for x in row["files"] if x["kind"] == "pdf")
     assert Path(f["path"]).name == pdfs[0].name
+    assert f["asset_id"] and Path(f["path"]).name == f"{f['asset_id']}.pdf"
+    assert "A Study of Wake Effects" not in Path(f["path"]).name
     # no folder-tree (v1) structure may be created anymore
     assert not [d for d in lib.iterdir() if d.is_dir()]
 
 
-def test_land_pdf_renames_on_title_change(client, tmp_path):
-    """After the title is edited, re-landing moves the file to the new name
-    and never deletes it (self-landing guard)."""
+def test_title_change_does_not_move_asset_and_replacement_keeps_old(
+        client, tmp_path):
+    """Title is display metadata only; re-landing different content creates a
+    new asset/link and retains the old asset + file untouched."""
     from lithub import managed_v2 as mv2
     import lithub.main as m
     pid = _make_paper_with_pdf(client, tmp_path)
+    row0 = client.get(f"/api/papers/{pid}").json()
+    before = Path(next(f for f in row0["files"] if f["kind"] == "pdf")["path"])
+    before_asset = next(f for f in row0["files"] if f["kind"] == "pdf")["asset_id"]
+    old_bytes = before.read_bytes()
     r = client.patch(f"/api/papers/{pid}",
                      json={"title": "Wake Effects Behind Yawed Turbines"})
     assert r.status_code == 200
-    before = Path(m.db.get_file(pid, "pdf")["path"])
-    final = mv2.land_pdf(m.cfg, m.db, pid, before)   # re-land same file
-    assert final.is_file()
-    assert "Yawed" in final.name
-    assert not before.exists() or before.samefile(final)
+    row1 = client.get(f"/api/papers/{pid}").json()
+    after = Path(next(f for f in row1["files"] if f["kind"] == "pdf")["path"])
+    assert after == before and after.is_file() and after.read_bytes() == old_bytes
+
+    # A genuine new content landing uses a new content-addressed file/path and
+    # leaves the previous asset file exactly as it was.
+    new_src = tmp_path / "new_version.pdf"
+    new_src.write_bytes(b"%PDF-1.4 replacement version " + b"z" * 80)
+    final = mv2.land_pdf(m.cfg, m.db, pid, new_src)
+    assert final.is_file() and final != before
+    assert "Yawed" not in final.name
+    assert before.is_file() and before.read_bytes() == old_bytes
+    d = client.get(f"/api/papers/{pid}").json()
+    current = next(f for f in d["files"] if f["kind"] == "pdf")
+    assert Path(current["path"]) == final and current["asset_id"] != before_asset
+    assert Path(final).read_bytes() == new_src.read_bytes()
 
 
 def test_long_title_keeps_240_and_writes(client, tmp_path):
@@ -68,32 +86,40 @@ def test_long_title_keeps_240_and_writes(client, tmp_path):
     assert p.is_file()
 
 
-def test_land_mineru_title_named(client, tmp_path):
-    """MinerU artifacts land at data/mineru/{title}.md + {title}_images/,
-    never the old data/library/{folder}/full.md tree."""
+def test_land_mineru_asset_id_named(client, tmp_path):
+    """MinerU artifacts land at data/mineru/{asset_id}.md + {asset_id}_images/,
+    never the old title-named data/library/{folder}/full.md tree."""
     import lithub.main as m
     from lithub import managed_v2 as mv2
     pid = _make_paper_with_pdf(client, tmp_path)
     client.patch(f"/api/papers/{pid}", json={"title": "Mineru Landing Check"})
     src = tmp_path / "full.md"
-    src.write_text("# Heading\n\ntext", encoding="utf-8")
+    src.write_text("# Heading\n\n![](images/img0.jpg)\n\ntext", encoding="utf-8")
     imgs = []
     idir = tmp_path / "images"
     idir.mkdir()
     for i in range(2):
         f = idir / f"img{i}.jpg"
-        f.write_bytes(b"\xff\xd8jpg")
+        f.write_bytes(b"\xff\xd8jpg" + bytes([i]))
         imgs.append(f)
     landed = mv2.land_mineru_artifacts(m.cfg, m.db, pid, src, imgs)
     md = Path(landed["md_path"])
-    assert md.parent == tmp_path / "data" / "mineru"
-    # real-library convention: spaces in titles are kept (illegal chars are not)
-    assert md.name == "Mineru Landing Check.md"
+    asset_id = landed["asset_id"]
+    assert asset_id and md.parent == tmp_path / "data" / "mineru"
+    assert md.name == f"{asset_id}.md" and "Mineru Landing Check" not in md.name
     assert landed["images"] == 2
-    assert (tmp_path / "data" / "mineru" / "Mineru Landing Check_images"
-            / "img0.jpg").is_file()
-    # old-style tree must not appear
+    img_dir = tmp_path / "data" / "mineru" / f"{asset_id}_images"
+    assert (img_dir / "img0.jpg").is_file() and (img_dir / "img1.jpg").is_file()
+    assert landed["image_dir"] == img_dir
+    # old title-style tree must not appear
     assert not list((tmp_path / "data" / "library").glob("*full.md"))
+    assert not list((tmp_path / "data" / "mineru").glob("Mineru Landing Check*"))
+    # asset/components recorded: old images are child assets of the md asset
+    comps = m.db._conn.execute(
+        "SELECT relative_path, relation FROM asset_components "
+        "WHERE parent_asset_id=? ORDER BY ordinal", (asset_id,)).fetchall()
+    assert [(c["relative_path"], c["relation"]) for c in comps] == [
+        ("images/img0.jpg", "image"), ("images/img1.jpg", "image")]
 
 
 def test_migrate_all_and_verify(client, papers_root):
@@ -239,9 +265,8 @@ def test_cdp_batch_gates_and_downloads(client, monkeypatch):
     m.db.upsert_file(p_has, "pdf", Path("x.pdf"), "paper.pdf", "sha-x", 10, "")
     m.db.set_status(p_has, pdf_status="available")
 
-    ui = client.get("/api/version").json()["ui_build"]
     r = client.post("/api/cdp/batch",
-                    json={"paper_ids": [p_ok, p_ppt, p_has, 9999], "ui": ui})
+                    json={"paper_ids": [p_ok, p_ppt, p_has, 9999]})
     assert r.status_code == 200
     body = r.json()
     assert body["eligible"] == [p_ok]
@@ -287,8 +312,7 @@ def test_cdp_batch_gate_reject_skips_this_paper_only(client, monkeypatch):
     pid, _ = m.db.upsert_paper("cdp/skip", import_root="test")
     m.db.set_field(pid, "kind", "article", "manual", 1.0)
     m.db.set_field(pid, "doi", "10.1000/cdp-skip", "manual", 1.0)
-    ui = client.get("/api/version").json()["ui_build"]
-    r = client.post("/api/cdp/batch", json={"paper_ids": [pid], "ui": ui})
+    r = client.post("/api/cdp/batch", json={"paper_ids": [pid]})
     bid = r.json()["batch_id"]
     final = None
     for _ in range(120):

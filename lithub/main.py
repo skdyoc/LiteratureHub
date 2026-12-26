@@ -1,6 +1,7 @@
-"""FastAPI application: local literature management UI + REST API.
+"""FastAPI application: local literature management REST API (v1 + legacy alias).
 
 Run:  python -m uvicorn lithub.main:app --host 127.0.0.1 --port 8765
+or:   python -m lithub serve
 """
 from __future__ import annotations
 
@@ -8,137 +9,221 @@ import hashlib
 import json
 import os
 import subprocess
-import webbrowser
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import (FastAPI, HTTPException, Query, Request,
+from contextlib import asynccontextmanager
+
+from fastapi import (APIRouter, FastAPI, HTTPException, Query, Request,
                      Response, UploadFile, File)
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import importer as imp
-from .config import Config, web_dir
+from .asset_store import AssetStoreError
+from .services import assets as assets_service
+from .services import importing as importing_service
+from .services import library as library_service
+from .services import merge as merge_service
+from .services import operations as operations_service
+from .services import papers as papers_service
+from .services import settings as settings_service
+from .services import tasks as tasks_service
+from .services import tooling as tooling_service
+from .services import ai as ai_service
+from .task_manager import resolve_manager
+from .ai_tools import service as ai_tools_service
+from .ai_tools.errors import ToolError
+from .config import Config
 from .db import Database
 from .mdrender import render_markdown
 from .connectors import proxy as proxy_mod   # 按需启停 + PAC(默认直连,名单走代理)
 from .connectors.cdp_publishers._base import HumanActionRequested
 
-cfg = Config.load()
-db = Database(cfg.db_path())
+from . import __version__ as PRODUCT_VERSION
+from .api import errors as api_errors
+from .api.middleware import ApiGuardMiddleware
+from .core import bootstrap as core_bootstrap
+from .versions import version_info
 
-app = FastAPI(title="LiteratureHub", version="1.1.0",
-              description="Local literature management MVP (phase 01)")
+#: The single router: mounted at /api/v1 (in OpenAPI) and at /api
+#: (include_in_schema=False, thin legacy compatibility).  Both prefixes share
+#: the exact same endpoint functions - business logic is never duplicated.
+v1_router = APIRouter()
 
-WEB_DIR = web_dir()
+
+#: Compatibility module globals: they always point at the ONE active
+#: AppContext's Config/Database (never a second connection).  They are None
+#: after ``import lithub.main`` when no AppContext exists yet; importing this
+#: module while a context is already active backfills them from
+#: ``current_context()`` (the desktop/serve entry points bootstrap BEFORE
+#: importing .main), and lithub.core.bootstrap syncs them on activate/clear.
+#: Tests may monkeypatch them like before.
+cfg = None
+db = None
 
 
-@app.exception_handler(Exception)
-async def on_error(request: Request, exc: Exception) -> JSONResponse:
-    return JSONResponse(status_code=500, content={"detail": f"{type(exc).__name__}: {exc}"})
+def _set_context_globals(ctx) -> None:
+    """Called by lithub.core.bootstrap when the active AppContext changes."""
+    global cfg, db
+    if ctx is None or getattr(ctx, "closed", False):
+        cfg = None
+        db = None
+    else:
+        cfg = ctx.cfg
+        db = ctx.db
+
+
+def _sync_from_current_context() -> None:
+    """Backfill cfg/db when this module is imported AFTER bootstrap().
+
+    Entry points such as ``lithub.desktop`` / ``lithub serve`` activate the
+    AppContext first and import ``lithub.main`` afterwards; the normal
+    activate hook in bootstrap could not see this module in sys.modules at
+    that point.  Import-time / create_app refresh closes that ordering gap.
+    """
+    try:
+        ctx = core_bootstrap.current_context()
+    except Exception:
+        ctx = None
+    if ctx is not None and not getattr(ctx, "closed", False):
+        _set_context_globals(ctx)
+
+
+_sync_from_current_context()
+
+
+# ----------------------------- shared helpers ---------------------------
 
 
 def _paper_or_404(paper_id: int) -> dict:
-    row = db.paper_row(paper_id)
-    if not row:
+    try:
+        return papers_service.paper_or_404(db, paper_id)
+    except papers_service.PaperNotFound:
         raise HTTPException(404, f"paper {paper_id} not found")
-    return row
 
 
 def _resolve_file(paper_id: int, kind: str) -> tuple[Path, dict]:
-    f = db.get_file(paper_id, kind)
-    if not f:
-        raise HTTPException(404, f"no {kind} file indexed for paper {paper_id}")
-    # phase-7b: managed v2 (title-named disk mirror) → mapped → raw
-    from . import managed_v2 as mv2
-    candidates = []
-    if kind == "pdf":
-        try:
-            p = mv2._managed_pdf_path(cfg, db, paper_id)
-            if p:
-                candidates.append(p)
-        except Exception:
-            pass
-    elif kind == "md":
-        try:
-            p = mv2._managed_md_path(cfg, db, paper_id)
-            if p:
-                candidates.append(p)
-        except Exception:
-            pass
-    candidates += [cfg.map_path(f["path"]), Path(f["path"])]
-    for p in candidates:
-        if p.is_file():
-            return p, dict(f)
-    raise HTTPException(
-        410, f"no {kind} file available (tried title-named managed copy, "
-             f"mapped and raw stored path)")
+    try:
+        return assets_service.resolve_file(cfg, db, paper_id, kind)
+    except assets_service.FileNotFound as e:
+        raise HTTPException(404, str(e))
+    except assets_service.FileUnavailable as e:
+        raise HTTPException(410, str(e))
 
 
 def _paper_detail(paper_id: int) -> dict:
-    with db._lock:
-        row = _paper_or_404(paper_id)
-        row["authors"] = [r["name"] for r in db._conn.execute(
-            "SELECT a.name FROM paper_authors pa JOIN authors a ON a.id=pa.author_id "
-            "WHERE pa.paper_id=? ORDER BY pa.position", (paper_id,))]
-        row["tags"] = [r["name"] for r in db._conn.execute(
-            "SELECT t.name FROM paper_tags pt JOIN tags t ON t.id=pt.tag_id "
-            "WHERE pt.paper_id=? ORDER BY t.name", (paper_id,))]
-        row["files"] = [dict(r) for r in db._conn.execute(
-            "SELECT id, kind, rel_path, path, size, sha256, status, managed "
-            "FROM files WHERE paper_id=? ORDER BY kind, rel_path", (paper_id,))]
-        row["provenance"] = db.provenance(paper_id)
-        if isinstance(row.get("keywords"), str):
+    try:
+        return papers_service.get_paper(cfg, db, paper_id)
+    except papers_service.PaperNotFound as e:
+        raise HTTPException(404, str(e))
+
+
+# --------------------------- 2.0-b2 task helpers -------------------------
+
+
+_UNSET = object()
+
+
+class _TaskStopped(Exception):
+    """Raised at a worker checkpoint when cancel/lost/terminal was observed."""
+
+    def __init__(self, reason: str = "stop"):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _task_manager():
+    ctx = core_bootstrap.current_context()
+    if ctx is not None and not getattr(ctx, "closed", False):
+        return ctx.task_manager
+    return resolve_manager(cfg=cfg, db=db,
+                           root=getattr(cfg, "root", None))
+
+
+def _task_update(task_id: int, state_mutator, *, item_kwargs: dict | None = None,
+                 event_type: str | None = None, event_message: str = "",
+                 event_level: str = "info", event_data: Any = None) -> dict:
+    """Persist progress state + one task item atomically."""
+    def _in_tx(c, row, state, res):
+        if item_kwargs:
             try:
-                row["keywords"] = json.loads(row["keywords"])
-            except json.JSONDecodeError:
-                row["keywords"] = []
-        return row
+                tasks_service.update_item(db, int(task_id), **item_kwargs)
+            except Exception:
+                pass
 
-# ----------------------------- UI + assets -----------------------------
-
-@app.get("/", response_class=HTMLResponse)
-def index() -> HTMLResponse:
-    """The page, with THIS build's stamp injected.
-
-    The frontend has no build step, so the only thing that can tell a tab it
-    is stale is the backend. Injecting the stamp into the HTML makes the
-    page's own build known SYNCHRONOUSLY (the old code fetched it async and a
-    fast click sent "unknown" - 2026-09-20)."""
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
-    stamp = f'<script>window.__UI_BUILD="{_ui_build()}";</script>'
-    if "window.__UI_BUILD" not in html:
-        html = html.replace("</head>", "  " + stamp + "\n</head>", 1)
-    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+    state, _ = tasks_service.mutate_state(
+        db, int(task_id), state_mutator, event_type=event_type,
+        event_message=event_message, event_level=event_level,
+        event_data=event_data, in_tx=_in_tx)
+    return state
 
 
-@app.middleware("http")
-async def _no_store_static(request, call_next):
-    """Never let the browser cache the UI.
+def _task_finalize_manifest(task_id: int) -> dict:
+    try:
+        man = tasks_service.write_manifest(db, int(task_id), cfg.root)
+        if man.get("ok"):
+            tasks_service.add_artifact(
+                db, int(task_id), kind="manifest", scope="manifest",
+                label="manifest.json", path=man["path"],
+                sha256=man["sha256"], size=man["size"])
+        return man
+    except Exception as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
-    A cached app.js is indistinguishable from "nothing changed" and cost two
-    whole batches on 2026-09-20. It is a local single-user app: caching the
-    page buys nothing and hides updates."""
-    resp = await call_next(request)
-    if request.url.path.startswith("/static/") or request.url.path == "/":
-        resp.headers["Cache-Control"] = "no-store, must-revalidate"
-        resp.headers["Pragma"] = "no-cache"
-    return resp
+
+def _task_or_404(ident: int, *, task_type: str | None = None) -> dict:
+    """Task-API lookup by ``tasks.id`` (never by legacy batch id)."""
+    try:
+        task = tasks_service.get_task(db, int(ident))
+    except tasks_service.TaskNotFound:
+        raise HTTPException(404, f"task {ident} not found")
+    if task_type and task.get("task_type") != task_type:
+        raise HTTPException(404, f"task {ident} not found")
+    return task
 
 
-app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+def _progress_payload_from_task(task: dict) -> dict:
+    """Legacy progress view synthesised from the persistent task row."""
+    ident = task.get("legacy_job_id") or task["id"]
+    st = dict(task.get("state") or {})
+    active = task["status"] in tasks_service.ACTIVE_STATUSES
+    out = {
+        "batch_id": ident,
+        "task_id": task["id"],
+        "task_status": task["status"],
+        "state": "running" if active else ("interrupted"
+                                           if task["status"] == "interrupted"
+                                           else "done"),
+        "total": int(st.get("total") or 0),
+        "done": int(st.get("done") or 0),
+        "current": st.get("current"),
+        "items": dict(st.get("items") or {}),
+        "results": list(st.get("results") or []),
+        "cancelled": bool(st.get("cancelled") or task.get("cancel_requested")
+                          or task["status"] == "cancelled"),
+        "interrupted": task["status"] == "interrupted",
+        "inspection_required": bool(task.get("inspection_required")),
+    }
+    for key in ("chain", "sources", "rejected", "unstarted", "error",
+                "detail", "pending", "pending_domain", "skipped",
+                "unsupported_seen", "action_required"):
+        if key in st:
+            out[key] = st[key]
+    return out
 
 
 # ----------------------------- papers API ------------------------------
 
-@app.get("/api/stats")
+
+@v1_router.get("/stats")
 def stats() -> dict:
-    return db.stats()
+    return papers_service.stats(db)
 
 
-@app.get("/api/papers")
+@v1_router.get("/papers")
 def list_papers(query: str = "", year: int | None = None,
                 has_pdf: bool | None = None, has_md: bool | None = None,
                 tag: str = "", sort: str = "updated_desc",
@@ -150,16 +235,12 @@ def list_papers(query: str = "", year: int | None = None,
     """mode=word -> FTS word search (default); mode=substring -> trigram
     substring search (Chinese 子串). The frontend auto-picks substring for
     CJK queries. group_id filters to a manual OR smart group (dynamic)."""
-    rows = db.list_papers(query=query, year=year, has_pdf=has_pdf,
-                          has_md=has_md, tag=tag, sort=sort, mode=mode,
-                          kind=kind)
-    if group_id is not None:
-        ids = set(db.group_paper_ids(group_id))
-        rows = [r for r in rows if r["id"] in ids]
-    return rows
+    return papers_service.search(
+        db, query=query, year=year, has_pdf=has_pdf, has_md=has_md,
+        tag=tag, sort=sort, mode=mode, group_id=group_id, kind=kind)
 
 
-@app.get("/api/papers/{paper_id}")
+@v1_router.get("/papers/{paper_id}")
 def get_paper(paper_id: int) -> dict:
     return _paper_detail(paper_id)
 
@@ -168,63 +249,45 @@ EDITABLE = {"title", "year", "journal", "volume", "issue", "pages", "doi",
             "abstract", "keywords", "notes", "authors", "kind"}
 
 
-@app.patch("/api/papers/{paper_id}")
+@v1_router.patch("/papers/{paper_id}")
 def edit_paper(paper_id: int, body: dict[str, Any]) -> dict:
-    _paper_or_404(paper_id)
-    changed = {}
-    for field, value in body.items():
-        if field not in EDITABLE:
-            continue
-        if field == "year":
-            value = int(value) if str(value).strip().isdigit() else None
-        if field == "keywords":
-            value = [k.strip() for k in str(value).split(",") if k.strip()] \
-                if isinstance(value, str) else value
-        if db.set_field(paper_id, field, value, "manual", 1.0):
-            changed[field] = value
-    db.reindex_fts(paper_id)
-    return {"changed": changed}
+    try:
+        return papers_service.edit_paper(db, paper_id, body)
+    except papers_service.PaperNotFound:
+        raise HTTPException(404, f"paper {paper_id} not found")
+    except papers_service.PaperConflict as e:
+        raise HTTPException(
+            409, detail={"code": "PAPER_CHANGED", "message": str(e),
+                         "expected_revision": e.expected,
+                         "actual_revision": e.actual})
 
 
-@app.post("/api/papers/{paper_id}/tags")
+@v1_router.post("/papers/{paper_id}/tags")
 def add_tag(paper_id: int, body: dict[str, str]) -> dict:
-    _paper_or_404(paper_id)
-    db.add_tag(paper_id, body.get("name", ""))
+    try:
+        papers_service.add_tag(db, paper_id, body.get("name", ""))
+    except papers_service.PaperNotFound:
+        raise HTTPException(404, f"paper {paper_id} not found")
     return {"ok": True}
 
 
-@app.delete("/api/papers/{paper_id}/tags")
+@v1_router.delete("/papers/{paper_id}/tags")
 def remove_tag(paper_id: int, name: str) -> dict:
-    _paper_or_404(paper_id)
-    db.remove_tag(paper_id, name)
+    try:
+        papers_service.remove_tag(db, paper_id, name)
+    except papers_service.PaperNotFound:
+        raise HTTPException(404, f"paper {paper_id} not found")
     return {"ok": True}
 
 
 def _delete_paper(paper_id: int, delete_managed: bool) -> dict:
-    _paper_or_404(paper_id)
-    purged = None
-    if delete_managed:
-        from . import managed_v2 as mv2
-        purged = mv2.purge_managed(cfg, db, paper_id)  # guard: managed root only
-    # audit BEFORE the delete: jobs.paper_id has an FK to papers
-    db.create_job("remove_paper", paper_id, "done",
-                  f"delete_managed={delete_managed}; "
-                  f"purged={purged['files_removed'] if purged else 0}")
-    with db.tx() as c:
-        # explicit cleanup: paper_authors rows cascade via FK when the
-        # pragma is on (Database.__init__), but external/maintenance
-        # connections may run without it — orphan authors must never
-        # survive a paper delete
-        c.execute("DELETE FROM paper_authors WHERE paper_id=?", (paper_id,))
-        c.execute("DELETE FROM papers WHERE id=?", (paper_id,))
-    db._conn.execute("DELETE FROM papers_fts WHERE papers_id=?", (paper_id,))
-    db._conn.execute("DELETE FROM papers_fts3 WHERE papers_id=?", (paper_id,))
-    db._conn.commit()
-    return {"ok": True, "delete_managed": delete_managed, "purged": purged,
-            "note": "数据库记录已移除;原文献树永不被触碰"}
+    try:
+        return papers_service.delete_paper(cfg, db, paper_id, delete_managed)
+    except papers_service.PaperNotFound:
+        raise HTTPException(404, f"paper {paper_id} not found")
 
 
-@app.delete("/api/papers/{paper_id}")
+@v1_router.delete("/papers/{paper_id}")
 def delete_paper(paper_id: int,
                  delete_managed: bool = Query(False)) -> dict:
     """Remove the DB record; optionally also delete the paper's MANAGED
@@ -237,7 +300,7 @@ class BatchDeleteBody(BaseModel):
     delete_managed: bool = False
 
 
-@app.post("/api/papers/delete-batch")
+@v1_router.post("/papers/delete-batch")
 def delete_paper_batch(body: BatchDeleteBody) -> dict:
     results = []
     for pid in body.paper_ids:
@@ -251,14 +314,16 @@ def delete_paper_batch(body: BatchDeleteBody) -> dict:
 
 # ------------------------- content endpoints ---------------------------
 
-@app.get("/api/papers/{paper_id}/markdown")
-def paper_markdown(paper_id: int) -> dict:
+@v1_router.get("/papers/{paper_id}/markdown")
+def paper_markdown(paper_id: int, request: Request) -> dict:
     p, _ = _resolve_file(paper_id, "md")
     html = render_markdown(p.read_text(encoding="utf-8", errors="replace"), paper_id)
+    if request.url.path.startswith("/api/v1/"):
+        html = html.replace('src="/api/papers/', 'src="/api/v1/papers/')
     return {"paper_id": paper_id, "html": html}
 
 
-@app.get("/api/papers/{paper_id}/pdf")
+@v1_router.get("/papers/{paper_id}/pdf")
 def paper_pdf(paper_id: int) -> FileResponse:
     p, _ = _resolve_file(paper_id, "pdf")
     # inline preview (phase-5 user feedback): never trigger a download
@@ -267,21 +332,79 @@ def paper_pdf(paper_id: int) -> FileResponse:
                         content_disposition_type="inline")
 
 
-@app.get("/api/papers/{paper_id}/images/{name}")
+@v1_router.get("/papers/{paper_id}/images/{name}")
 def paper_image(paper_id: int, name: str) -> FileResponse:
     if "/" in name or "\\" in name or ".." in name or not name:
         raise HTTPException(400, "invalid image name")
-    row = db._conn.execute(
-        "SELECT path, managed, rel_path FROM files WHERE paper_id=? AND kind='image' "
-        "AND rel_path=?", (paper_id, f"images/{name}")).fetchone()
-    if not row:
-        raise HTTPException(404, "image not found for this paper")
-    # phase-7b: title-named managed first, then mapped, then raw
-    _cands = [cfg.map_path(row["path"]), Path(row["path"])]
-    p = next((c for c in _cands if c.is_file()), None)
-    if p is None:
-        raise HTTPException(410, "image file no longer exists "
-                                 "(tried managed/mapped/raw paths)")
+    p = None
+    if db.is_v2:
+        from . import pathnorm
+        from .asset_store import AssetStore
+        try:
+            req_rel = pathnorm.normalize_rel_path(f"images/{name}",
+                                                   label="image name")
+            req_key = pathnorm.path_key(req_rel)
+        except pathnorm.PathValidationError as e:
+            raise HTTPException(400, str(e))
+        store = AssetStore(cfg, db)
+        rows = db._conn.execute(
+            "SELECT ac.relative_path, a.* FROM asset_components ac "
+            "JOIN paper_assets pa ON pa.asset_id=ac.parent_asset_id "
+            "JOIN assets a ON a.asset_id=ac.child_asset_id "
+            "WHERE pa.paper_id=? AND pa.status<>'superseded' "
+            "AND a.kind='image' ORDER BY ac.ordinal, ac.relative_path",
+            (paper_id,)).fetchall()
+        candidate_assets = []
+        for r in rows:
+            try:
+                if pathnorm.path_key(pathnorm.normalize_rel_path(r["relative_path"])) == req_key:
+                    candidate_assets.append(dict(r))
+            except Exception:
+                continue
+        # fall back to explicit image links (legacy and compatibility links)
+        if not candidate_assets:
+            for r in db._conn.execute(
+                    "SELECT pa.rel_path, a.* FROM paper_assets pa "
+                    "JOIN assets a ON a.asset_id=pa.asset_id "
+                    "WHERE pa.paper_id=? AND pa.status<>'superseded' "
+                    "AND a.kind='image'", (paper_id,)).fetchall():
+                try:
+                    if pathnorm.path_key(pathnorm.normalize_rel_path(r["rel_path"])) == req_key:
+                        candidate_assets.append(dict(r))
+                except Exception:
+                    continue
+        for cand in candidate_assets:
+            resolved = store.resolve_asset_path(cand)
+            if resolved and resolved.is_file():
+                p = resolved
+                break
+        if p is None:
+            # legacy query compatibility for migrated images without links
+            row = db._conn.execute(
+                "SELECT path FROM files WHERE paper_id=? AND kind='image' "
+                "AND rel_path=?", (paper_id, f"images/{name}")).fetchone()
+            if row and row["path"]:
+                for c in (cfg.map_path(row["path"]), Path(row["path"])):
+                    if c.is_file():
+                        p = c
+                        break
+        if p is None:
+            if not candidate_assets:
+                raise HTTPException(404, "image not found for this paper")
+            raise HTTPException(410, "image file no longer exists "
+                                     "(asset/ mapped/ raw paths tried)")
+    else:
+        row = db._conn.execute(
+            "SELECT path, managed, rel_path FROM files WHERE paper_id=? AND kind='image' "
+            "AND rel_path=?", (paper_id, f"images/{name}")).fetchone()
+        if not row:
+            raise HTTPException(404, "image not found for this paper")
+        # phase-7b: title-named managed first, then mapped, then raw
+        _cands = [cfg.map_path(row["path"]), Path(row["path"])]
+        p = next((c for c in _cands if c.is_file()), None)
+        if p is None:
+            raise HTTPException(410, "image file no longer exists "
+                                     "(tried managed/mapped/raw paths)")
     suffix = p.suffix.lower()
     media = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
              "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp"}.get(
@@ -289,7 +412,7 @@ def paper_image(paper_id: int, name: str) -> FileResponse:
     return FileResponse(p, media_type=media)
 
 
-@app.get("/api/papers/{paper_id}/export")
+@v1_router.get("/papers/{paper_id}/export")
 def export_paper(paper_id: int) -> dict:
     """metadata.json export (export format only - not the source of truth)."""
     return _paper_detail(paper_id)
@@ -297,247 +420,39 @@ def export_paper(paper_id: int) -> dict:
 
 # ----------------------------- workflows --------------------------------
 
-@app.post("/api/import")
+@v1_router.post("/import")
 def run_import(body: dict[str, Any]) -> dict:
     root = body.get("root", "").strip()
     if not root:
         raise HTTPException(400, "root is required")
-    r = Path(root)
-    if not r.is_dir():
+    if not Path(root).is_dir():
         raise HTTPException(400, f"not a directory: {root}")
     enrich = bool(body.get("enrich", cfg.get("import_defaults.enrich", True)))
-    report = imp.import_root(
-        r, db, enrich=enrich,
-        crossref_mailto=cfg.get("connectors.crossref.mailto"),
-        openalex_mailto=cfg.get("connectors.openalex.mailto"))
-    # phase-6: classify kind + smart-title fixup for every newly created paper
-    for p in report.papers:
-        if not p.created:
-            continue
-        prow = db._conn.execute(
-            "SELECT id FROM papers WHERE import_root=? AND folder=?",
-            (str(r.resolve() if False else Path(root)), p.folder)).fetchone()
-        if not prow:
-            continue
-        pid = int(prow["id"])
-        row = db.paper_row(pid) or {}
-        md_text = None
-        fmd = db.get_file(pid, "md")
-        if fmd:
-            try:
-                fp, _ = _resolve_file(pid, "md")
-                md_text = fp.read_text(encoding="utf-8", errors="replace")
-            except HTTPException:
-                md_text = None
-        stem = row["folder"].split("/")[-1]
-        _classify_and_set(pid, stem, md_text)
-        if clf.parse_bibtex_filename(stem) or clf.detect_truncation(stem):
-            _smart_title_fixup(pid, stem)
-    # (phase-7 auto-copy is handled inside importer._import_plan)
-    # phase-7b: auto-copy at API layer (pure disk mirror, no DB rows)
-    if cfg.get("app.manage_files", "copy") == "copy":
-        from .managed_v2 import migrate_paper as _mp
-        for p in report.papers:
-            if p.created:
-                try:
-                    _prow = db._conn.execute(
-                        "SELECT id FROM papers WHERE import_root=? AND folder=?",
-                        (str(r), p.folder)).fetchone()
-                    if _prow:
-                        _mp(cfg, db, int(_prow["id"]))
-                except Exception:
-                    pass
-    return json.loads(imp.report_json_path(report))
+    ikey = body.get("idempotency_key")
+    try:
+        _task, rdict = operations_service.run_import_folder(
+            cfg, db, _task_manager(), root, enrich,
+            idempotency_key=(str(ikey) if ikey else None), created_by="api")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return rdict
 
 
-@app.post("/api/enrich/smart/{paper_id}")
+@v1_router.post("/enrich/smart/{paper_id}")
 def enrich_smart(paper_id: int) -> dict:
-    """智能补齐（双路径）：
-    A. Elsevier Scopus TITLE 搜索 —— 按标题精确查 Scopus 补缺字段
-       （journal/doi/year/authors，source=elsevier 0.95）；
-    B. 路径 A 后仍缺的字段 -> 读取该文献的 Markdown（受管库或原始路径）
-       -> DeepSeek（connectors.ai，Anthropic 格式）识别元数据
-       （source=ai 0.6，manual 永不被覆盖）。
-    """
-    import json as _json
-    import re as _re
-    row = _paper_or_404(paper_id)
-    title = (row["title"] or "").strip()
-
-    def _missing(r):
-        miss = []
-        for f in ("title", "year", "journal", "doi"):
-            if not r[f]:
-                miss.append(f)
-        # JOIN, not bare paper_authors COUNT: orphan rows (author_id missing
-        # from authors) must still count as "no authors" so smart enrich
-        # re-runs the field instead of silently skipping it forever
-        authors = db._conn.execute(
-            "SELECT COUNT(*) n FROM paper_authors pa "
-            "JOIN authors a ON a.id=pa.author_id WHERE pa.paper_id=?",
-            (paper_id,)).fetchone()["n"]
-        if not authors:
-            miss.append("authors")
-        return miss
-
-    def _enrich_elsevier():
-        out = {"hit": False, "filled": []}
-        if not title or len(title) < 8:
-            return out
-        try:
-            import requests as _req
-            key_file = cfg.resolve_data_path(
-                cfg.get("connectors.elsevier.api_key_file"))
-            _key = open(key_file).read().strip()
-            _r = _req.get(
-                "https://api.elsevier.com/content/search/scopus",
-                params={"query": f'TITLE("{title}")', "count": 3,
-                        "view": "STANDARD"},
-                headers={"X-ELS-APIKey": _key, "Accept": "application/json"},
-                timeout=30)
-            db.record_api_call("elsevier", paper_id, "smart-enrich")
-            entries = (_r.json().get("search-results", {})).get("entry", [])
-        except Exception:
-            return out
-        if not entries:
-            return out
-        hit = entries[0]
-        t_hit = (hit.get("dc:title") or "").strip()
-        if t_hit and title[:30].lower() not in t_hit.lower()                 and t_hit[:30].lower() not in title.lower():
-            return out
-        out["hit"] = True
-        cand = {"doi": hit.get("prism:doi"),
-                "journal": hit.get("prism:publicationName"),
-                "year": (hit.get("prism:coverDate") or "")[:4] or None,
-                "authors": (hit.get("dc:creator") or "").split("; ")
-                           if hit.get("dc:creator") else []}
-        for f, v in cand.items():
-            if not v:
-                continue
-            if f == "authors":
-                # JOIN: orphan paper_authors rows are NOT "having authors"
-                have = db._conn.execute(
-                    "SELECT COUNT(*) n FROM paper_authors pa "
-                    "JOIN authors a ON a.id=pa.author_id WHERE pa.paper_id=?",
-                    (paper_id,)).fetchone()["n"]
-                if have:
-                    continue
-            elif row[f]:
-                continue
-            try:
-                if db.set_field(paper_id, f, v, "elsevier", 0.95):
-                    out["filled"].append(f)
-            except Exception:
-                pass
-        return out
-
-    def _read_md():
-        from .managed_v2 import _managed_md_path
-        try:
-            mp = _managed_md_path(cfg, db, paper_id)
-            if mp and mp.is_file():
-                return mp.read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
-        mrow = db._conn.execute(
-            "SELECT path FROM files WHERE paper_id=? AND kind='md'",
-            (paper_id,)).fetchone()
-        if mrow and mrow[0]:
-            for cand in (Path(mrow[0]), cfg.map_path(mrow[0])):
-                try:
-                    if cand.is_file():
-                        return cand.read_text(encoding="utf-8",
-                                              errors="replace")
-                except OSError:
-                    continue
-        return ""
-
-    def _enrich_deepseek(md_text):
-        out = {"filled": []}
-        from .connectors.ai import AiProvider
-        try:
-            prov = AiProvider(
-                cfg.get("connectors.ai.base_url"),
-                cfg.resolve_data_path(cfg.get("connectors.ai.api_key_file")),
-                cfg.get("connectors.ai.model", "deepseek-v4-flash"),
-                provider=cfg.get("connectors.ai.provider", "deepseek"))
-        except Exception as e:
-            out["error"] = f"ai not configured: {e}"
-            return out
-        sys_prompt = ("You extract bibliographic metadata from an academic "
-                      "document. Reply with ONLY a JSON object, no thinking, "
-                      "no code fences, no explanation. Keys: title, authors "
-                      "(array), year, journal, volume, issue, pages, doi, "
-                      "keywords (array). Use null for unknown fields. Do not "
-                      "invent values.")
-        try:
-            raw = prov.chat(sys_prompt,
-                            "Document head: " + md_text[:8000],
-                            max_tokens=2048)
-            db.record_api_call("ai", paper_id, "smart-enrich")
-        except Exception as e:
-            out["error"] = f"ai call failed: {str(e)[:150]}"
-            return out
-        data = None
-        try:
-            data = _json.loads(raw)
-        except Exception:
-            m = _re.search(r"\{[^}]*\}", raw, _re.S)
-            if m:
-                try:
-                    data = _json.loads(m.group(0))
-                except Exception:
-                    data = None
-        if not isinstance(data, dict):
-            out["error"] = f"ai returned non-JSON: {raw[:100]}"
-            return out
-        for f, v in data.items():
-            if f not in ("title", "year", "journal", "volume", "issue",
-                         "pages", "doi", "authors", "keywords"):
-                continue
-            if v in (None, "", [], "null"):
-                continue
-            if f == "authors":
-                if isinstance(v, str):
-                    v = [a.strip() for a in v.split(",") if a.strip()]
-                # JOIN: orphan paper_authors rows are NOT "having authors"
-                have = db._conn.execute(
-                    "SELECT COUNT(*) n FROM paper_authors pa "
-                    "JOIN authors a ON a.id=pa.author_id WHERE pa.paper_id=?",
-                    (paper_id,)).fetchone()["n"]
-                if have:
-                    continue
-            elif f in ("title", "year", "journal", "doi") and row[f]:
-                continue
-            try:
-                if db.set_field(paper_id, f, v, "ai", 0.6):
-                    out["filled"].append(f)
-            except Exception:
-                pass
-        return out
-
-    a = _enrich_elsevier()
-    missing = _missing(_paper_or_404(paper_id))
-    b = {}
-    if missing:
-        md_text = _read_md()
-        if md_text:
-            b = _enrich_deepseek(md_text)
-        else:
-            b = {"error": "no markdown available for this paper"}
-    return {"paper_id": paper_id, "elsevier": a, "deepseek": b,
-            "remaining": _missing(_paper_or_404(paper_id))}
+    """智能补齐（Elsevier Scopus 按标题补缺 + Markdown 交 AI 补缺）。"""
+    try:
+        return importing_service.enrich_smart(cfg, db, paper_id)
+    except papers_service.PaperNotFound:
+        raise HTTPException(404, f"paper {paper_id} not found")
 
 
-@app.post("/api/enrich/{paper_id:int}")
+@v1_router.post("/enrich/{paper_id:int}")
 def enrich_paper(paper_id: int) -> dict:
-    _paper_or_404(paper_id)
-    result = imp.enrich_from_remotes(
-        db, paper_id,
-        crossref_mailto=cfg.get("connectors.crossref.mailto"),
-        openalex_mailto=cfg.get("connectors.openalex.mailto"))
-    db.reindex_fts(paper_id)
-    return result
+    try:
+        return importing_service.enrich_paper(cfg, db, paper_id)
+    except papers_service.PaperNotFound:
+        raise HTTPException(404, f"paper {paper_id} not found")
 
 
 class ExternalSearchRequest(BaseModel):
@@ -548,7 +463,7 @@ class ExternalSearchRequest(BaseModel):
     count: int = Field(default=10, ge=1, le=100)
 
 
-@app.post("/api/search/external")
+@v1_router.post("/search/external")
 def external_search(body: ExternalSearchRequest) -> dict:
     """Elsevier Scopus search - real connector; honest error when no API key.
     Phase-7b: auto-creates a search group '在线检索-{query}' with results."""
@@ -591,7 +506,7 @@ def _save_search_results(query: str, result: dict) -> None:
                               ensure_ascii=False), gid))
 
 
-@app.post("/api/search-group/{group_id}/move")
+@v1_router.post("/search-group/{group_id}/move")
 def search_group_move(group_id: int, body: dict[str, Any]) -> dict:
     """Move selected papers from a search group to a user's manual group.
     NoteExpress-style: select → move to my folder."""
@@ -621,7 +536,7 @@ def search_group_move(group_id: int, body: dict[str, Any]) -> dict:
     return {"moved": len(moved), "dois": moved}
 
 
-@app.post("/api/import/elsevier")
+@v1_router.post("/import/elsevier")
 def import_elsevier(body: dict[str, Any]) -> dict:
     """Import selected Scopus results as papers (source='elsevier', conf 0.95).
 
@@ -639,65 +554,161 @@ def import_elsevier(body: dict[str, Any]) -> dict:
         raise HTTPException(404, f"group {group_id} not found")
     key_file = cfg.resolve_data_path(cfg.get("connectors.elsevier.api_key_file"))
     result = {"imported": [], "skipped": [], "errors": []}
+    manager = _task_manager()
+    ikey = body.get("idempotency_key")
+    task, reused = tasks_service.create_task(
+        db, task_type="import_elsevier",
+        params={"entries": entries, "fetch_abstract": fetch_abstract,
+                "group_id": group_id},
+        items=[{"item_key": f"entry:{i}", "item_type": "entry"}
+               for i in range(len(entries))],
+        idempotency_key=(str(ikey) if ikey else None), created_by="api",
+        check_paper_conflict=False)
+    tid = int(task["id"])
+    if reused and task["status"] in tasks_service.TERMINAL_STATUSES:
+        stored = dict(task.get("result") or {})
+        # Replay must match the first call's response shape (lists of entry
+        # dicts), not the compact count summary stored alongside it.  Older
+        # rows kept only imported_items/skipped_items.
+        if isinstance(stored.get("response"), dict):
+            resp = stored["response"]
+            return {"imported": list(resp.get("imported") or []),
+                    "skipped": list(resp.get("skipped") or []),
+                    "errors": list(resp.get("errors") or [])}
+        if "imported_items" in stored or "skipped_items" in stored:
+            return {"imported": list(stored.get("imported_items") or []),
+                    "skipped": list(stored.get("skipped_items") or []),
+                    "errors": list(stored.get("errors_items") or [])}
+        if isinstance(stored.get("imported"), list) or isinstance(
+                stored.get("skipped"), list):
+            return stored
+    started = tasks_service.start_task(db, tid, manager.boot_id)
+    entry_states: list[dict] = []
 
     def _attach(pid: int) -> None:
         if group_id:
             db.group_add_papers(int(group_id), [pid])
 
-    for e in entries:
-        doi = (e.get("doi") or "").strip()
-        title = (e.get("title") or "").strip()
-        if not title:
-            result["errors"].append({"title": title, "detail": "entry has no title"})
-            continue
-        if doi:
-            dup = db._conn.execute(
-                "SELECT id FROM papers WHERE doi_normalized=?", (doi.lower(),)).fetchone()
-            if dup:
-                _attach(int(dup["id"]))    # already in library: still join the group
-                result["skipped"].append({"title": title, "doi": doi,
-                                          "detail": "doi already in library"})
+    try:
+        for idx_e, e in enumerate(entries):
+            doi = (e.get("doi") or "").strip()
+            title = (e.get("title") or "").strip()
+            if not title:
+                result["errors"].append({"title": title, "detail": "entry has no title"})
+                entry_states.append({"i": idx_e, "status": "failed",
+                                     "outcome": "error", "reason": "entry has no title"})
                 continue
-        paper_id, created = db.upsert_paper(
-            f"scopus/{doi or title[:60]}", import_root="elsevier-api")
-        if not created:
+            if doi:
+                dup = db._conn.execute(
+                    "SELECT id FROM papers WHERE doi_normalized=?",
+                    (doi.lower(),)).fetchone()
+                if dup:
+                    _attach(int(dup["id"]))
+                    result["skipped"].append({"title": title, "doi": doi,
+                                              "detail": "doi already in library"})
+                    entry_states.append({"i": idx_e, "status": "succeeded",
+                                         "outcome": "skipped",
+                                         "paper_id": int(dup["id"]),
+                                         "reason": "doi already in library"})
+                    continue
+            paper_id, created = db.upsert_paper(
+                f"scopus/{doi or title[:60]}", import_root="elsevier-api")
+            if not created:
+                _attach(paper_id)
+                result["skipped"].append({"title": title, "doi": doi,
+                                          "detail": "already imported"})
+                entry_states.append({"i": idx_e, "status": "succeeded",
+                                     "outcome": "skipped", "paper_id": paper_id,
+                                     "reason": "already imported"})
+                continue
+            db.set_field(paper_id, "title", title, "elsevier", 0.95)
+            if doi:
+                db.set_field(paper_id, "doi", doi, "elsevier", 0.95)
+            authors = e.get("authors") or []
+            if doi and len(authors) < 2:
+                # scopus_search's dc:creator is only the FIRST author; ask the
+                # abstract record for the whole list before writing authors at
+                # 0.95 (2026-11-10: a truncated-but-confident list blocked every
+                # later correction on 478 papers)
+                try:
+                    fuller = elsevier.article_authors(doi, key_file)
+                    if len(fuller) > len(authors):
+                        authors = fuller
+                except Exception:
+                    pass
+            if authors:
+                db.set_field(paper_id, "authors", authors, "elsevier", 0.95)
+            if e.get("journal"):
+                db.set_field(paper_id, "journal", e["journal"], "elsevier", 0.95)
+            if e.get("year"):
+                db.set_field(paper_id, "year", int(e["year"]), "elsevier", 0.95)
+            entry_err = ""
+            if fetch_abstract and doi:
+                try:
+                    abstract = elsevier.article_abstract(doi, key_file)
+                    if abstract:
+                        db.set_field(paper_id, "abstract", abstract.strip(), "elsevier", 0.9)
+                except Exception as ex:
+                    entry_err = f"abstract fetch: {ex}"
+                    result["errors"].append({"title": title,
+                                             "detail": entry_err})
+            db.reindex_fts(paper_id)
+            db.set_status(paper_id)
             _attach(paper_id)
-            result["skipped"].append({"title": title, "doi": doi,
-                                      "detail": "already imported"})
-            continue
-        db.set_field(paper_id, "title", title, "elsevier", 0.95)
-        if doi:
-            db.set_field(paper_id, "doi", doi, "elsevier", 0.95)
-        authors = e.get("authors") or []
-        if doi and len(authors) < 2:
-            # scopus_search's dc:creator is only the FIRST author; ask the
-            # abstract record for the whole list before writing authors at
-            # 0.95 (2026-11-10: a truncated-but-confident list blocked every
-            # later correction on 478 papers)
+            result["imported"].append({"paper_id": paper_id, "title": title, "doi": doi})
+            entry_states.append({"i": idx_e, "status": "succeeded",
+                                 "outcome": "imported",
+                                 "paper_id": paper_id, "reason": entry_err})
+    except Exception as e:
+        try:
+            tasks_service.finish_task(
+                db, tid, "failed", result={"error": f"{type(e).__name__}: {e}"},
+                worker_id=manager.boot_id, error_code="IMPORT_ELSEVIER_FAILED",
+                error_message=f"{type(e).__name__}: {e}")
+        except Exception:
+            pass
+        raise
+    if started.get("started"):
+        for st_e in entry_states:
             try:
-                fuller = elsevier.article_authors(doi, key_file)
-                if len(fuller) > len(authors):
-                    authors = fuller
+                tasks_service.update_item(
+                    db, tid, item_key=f"entry:{st_e['i']}",
+                    status=st_e["status"], outcome=st_e["outcome"],
+                    reason=st_e.get("reason", ""),
+                    result=st_e if st_e["status"] == "succeeded" else None,
+                    finished=True,
+                    event_type="item_succeeded" if st_e["status"] == "succeeded"
+                    else "item_failed",
+                    event_message=f"entry {st_e['i']}: {st_e['outcome']}",
+                    event_level="info" if st_e["status"] == "succeeded" else "warn")
+                if st_e.get("paper_id"):
+                    with db.tx() as c:
+                        c.execute("UPDATE task_items SET paper_id=?, active=0 "
+                                  "WHERE task_id=? AND item_key=?",
+                                  (int(st_e["paper_id"]), tid,
+                                   f"entry:{st_e['i']}"))
             except Exception:
                 pass
-        if authors:
-            db.set_field(paper_id, "authors", authors, "elsevier", 0.95)
-        if e.get("journal"):
-            db.set_field(paper_id, "journal", e["journal"], "elsevier", 0.95)
-        if e.get("year"):
-            db.set_field(paper_id, "year", int(e["year"]), "elsevier", 0.95)
-        if fetch_abstract and doi:
-            try:
-                abstract = elsevier.article_abstract(doi, key_file)
-                if abstract:
-                    db.set_field(paper_id, "abstract", abstract.strip(), "elsevier", 0.9)
-            except Exception as ex:
-                result["errors"].append({"title": title,
-                                         "detail": f"abstract fetch: {ex}"})
-        db.reindex_fts(paper_id)
-        db.set_status(paper_id)
-        _attach(paper_id)
-        result["imported"].append({"paper_id": paper_id, "title": title, "doi": doi})
+        items_now = tasks_service.list_items(db, tid)
+        final_status = tasks_service.derive_terminal_status(items_now)
+        tasks_service.finish_task(
+            db, tid, final_status,
+            result={"imported": len(result["imported"]),
+                    "skipped": len(result["skipped"]),
+                    "errors": len(result["errors"]),
+                    "imported_items": result["imported"],
+                    "skipped_items": result["skipped"],
+                    "errors_items": result["errors"],
+                    "response": {"imported": result["imported"],
+                                 "skipped": result["skipped"],
+                                 "errors": result["errors"]}},
+            worker_id=manager.boot_id,
+            event_message=f"import_elsevier: imported={len(result['imported'])} "
+                          f"skipped={len(result['skipped'])} errors={len(result['errors'])}")
+        try:
+            _task_finalize_manifest(tid)
+        except Exception:
+            pass
     db.create_job("import_elsevier", None, "done",
                   f"imported={len(result['imported'])} skipped={len(result['skipped'])} "
                   f"errors={len(result['errors'])} group={group_id or '-'}")
@@ -763,10 +774,11 @@ def _download_http(url: str, dest: Path) -> Path:
     return dest
 
 
-@app.post("/api/download/{paper_id}")
+@v1_router.post("/download/{paper_id}")
 def download_pdf(paper_id: int) -> dict:
     """OA-first, then dedicated-Chrome CDP. Honest statuses, never fake success.
-    Phase-8: downloaded pdfs land title-named at data/library/{title}.pdf."""
+    Schema v2 lands through AssetStore at data/library/{asset_id}.pdf; legacy
+    v1 databases keep the phase-8 title-named mirror path."""
     from . import managed_v2 as mv2
     from .connectors import cdp as cdp_mod
     row = _paper_or_404(paper_id)
@@ -785,10 +797,21 @@ def download_pdf(paper_id: int) -> dict:
             scratch = cfg.root / "data" / "downloads" / row["folder"]
             tmp = scratch / "paper.pdf"
             _download_http(oa["oa_url"], tmp)
-            final = mv2.land_pdf(cfg, db, paper_id, tmp)   # -> {title}.pdf
-            db.upsert_file(paper_id, "pdf", final, final.name,
-                           imp.sha256_of(final), final.stat().st_size, "")
-            db.set_status(paper_id, pdf_status="available")
+            if db.is_v2:
+                from .asset_store import AssetStore
+                import uuid as _uuid
+                store = AssetStore(cfg, db)
+                r = store.redownload(
+                    paper_id=paper_id, source_path=tmp,
+                    source_ref=f"oa:{oa['oa_url']}",
+                    idempotency_key=f"download-oa:{paper_id}:{_uuid.uuid4().hex}",
+                    caller_id="download-api")
+                final = Path(str(r.get("origin_path") or r["path"]))
+            else:
+                final = mv2.land_pdf(cfg, db, paper_id, tmp)   # -> {title}.pdf
+                db.upsert_file(paper_id, "pdf", final, final.name,
+                               imp.sha256_of(final), final.stat().st_size, "")
+                db.set_status(paper_id, pdf_status="available")
             job_id = db.create_job("download_pdf", paper_id, "done",
                                    f"via open access: {oa['oa_url']}")
             return {"status": "downloaded", "via": "open_access",
@@ -819,10 +842,22 @@ def download_pdf(paper_id: int) -> dict:
         result = downloader.download_via_doi(doi, out,
                                              expect_title=row["title"] or "")
         if result.get("status") == "downloaded":
-            final = mv2.land_pdf(cfg, db, paper_id, Path(result["pdf_path"]))
-            db.upsert_file(paper_id, "pdf", final, final.name,
-                           imp.sha256_of(final), final.stat().st_size, "")
-            db.set_status(paper_id, pdf_status="available")
+            if db.is_v2:
+                from .asset_store import AssetStore
+                import uuid as _uuid
+                store = AssetStore(cfg, db)
+                rr = store.redownload(
+                    paper_id=paper_id,
+                    source_path=Path(result["pdf_path"]),
+                    source_ref=f"cdp:{doi}",
+                    idempotency_key=f"download-cdp:{paper_id}:{_uuid.uuid4().hex}",
+                    caller_id="download-api")
+                final = Path(str(rr.get("origin_path") or rr["path"]))
+            else:
+                final = mv2.land_pdf(cfg, db, paper_id, Path(result["pdf_path"]))
+                db.upsert_file(paper_id, "pdf", final, final.name,
+                               imp.sha256_of(final), final.stat().st_size, "")
+                db.set_status(paper_id, pdf_status="available")
             result["pdf_path"] = str(final)
         # on verification_required the dedicated chrome stays OPEN so the user
         # can finish the human check; only close it in every other case
@@ -848,90 +883,303 @@ def download_pdf(paper_id: int) -> dict:
 
 class ConvertBatchBody(BaseModel):
     paper_ids: list[int] = Field(min_length=1, max_length=50)
-
-
-# in-memory batch progress (paper_id -> status per batch)
-_batch_progress: dict[int, dict] = {}
-_batch_threads: list = []
+    idempotency_key: str | None = None
 
 
 def wait_all_batches(timeout: float = 30.0) -> None:
-    """Join all background batch threads (tests call this before closing
-    the shared sqlite connection - a live worker on a closed connection
-    crashes the interpreter with an access violation)."""
+    """Join all background workers (persistent tasks; runtime threads live in
+    the AppContext TaskManager).  Tests call this before closing the shared
+    sqlite connection."""
     import time as _t
     deadline = _t.time() + timeout
-    for th in list(_batch_threads):
-        remain = max(0.05, deadline - _t.time())
-        th.join(remain)
-    # acquire-framework batches keep their own thread list (lithub/acquire/runner.py)
-    from .acquire import runner as _acquire_runner
-    _acquire_runner.wait_all(max(0.05, deadline - _t.time()))
+    try:
+        mgr = _task_manager()
+        mgr.wait_all(max(0.05, deadline - _t.time()))
+    except Exception:
+        pass
 
 
-@app.post("/api/convert/batch")          # static path BEFORE the param route
+def _make_convert_state(pids: list[int]) -> dict:
+    return {"total": len(pids), "done": 0, "current": None,
+            "items": {str(pid): "queued" for pid in pids},
+            "state": "running", "results": [], "cancelled": False}
+
+
+def _create_convert_task(pids: list[int], *, idempotency_key: str | None = None,
+                         legacy_job: bool = True, created_by: str = "api"
+                         ) -> tuple[dict, bool, dict]:
+    st = _make_convert_state(pids)
+    job = ({"kind": "batch_convert", "status": "running",
+            "detail": f"total={len(pids)} done=0", "state": st}
+           if legacy_job else {"kind": "convert_md", "status": "running",
+                               "detail": f"total={len(pids)} done=0",
+                               "state": st})
+    task, reused = tasks_service.create_task(
+        db, task_type="convert_md", params={"paper_ids": pids},
+        items=[{"item_key": str(pid), "paper_id": pid, "item_type": "paper"}
+               for pid in pids],
+        idempotency_key=idempotency_key, created_by=created_by,
+        legacy_job=job)
+    return task, reused, st
+
+
+def _start_convert_task_batch(paper_ids: list[int], *,
+                              idempotency_key: str | None = None,
+                              created_by: str = "api") -> dict:
+    pids = list(dict.fromkeys(int(p) for p in paper_ids))
+    task, reused, _st = _create_convert_task(
+        pids, idempotency_key=idempotency_key, legacy_job=True,
+        created_by=created_by)
+    task_id = int(task["id"])
+    batch_id = task.get("legacy_job_id") or task_id
+    if reused:
+        prog = _progress_payload_from_task(task)
+        return {"batch_id": batch_id, "results": prog.get("results", []),
+                "task_id": task_id, "reused": True, "state": task["status"]}
+    manager = _task_manager()
+    manager.spawn(task_id, _run_convert_task,
+                  args=(task_id, batch_id, pids, manager),
+                  name=f"convert-{batch_id}")
+    return {"batch_id": batch_id, "results": [], "task_id": task_id}
+
+
+@v1_router.post("/convert/batch")          # static path BEFORE the param route
 def convert_batch(body: ConvertBatchBody) -> dict:
-    """Server-side batch PDF->MD conversion (serial, concurrency 1) in a
-    BACKGROUND thread - returns the batch_id immediately so the frontend can
-    poll /api/batch-progress/{id} while conversion runs (a synchronous loop
-    here made the progress modal stick at 0/N)."""
-    batch_id = db.create_job("batch_convert", None, "running",
-                             f"total={len(body.paper_ids)} done=0")
-    _batch_progress[batch_id] = {
-        "total": len(body.paper_ids), "done": 0, "current": None,
-        "items": {pid: "queued" for pid in body.paper_ids},
-        "state": "running", "results": []}
+    """Server-side batch PDF->MD conversion in a background worker; state is
+    persisted as a ``convert_md`` task (poll /api/batch-progress/{id} or the
+    v1 task API)."""
+    return _start_convert_task_batch(
+        body.paper_ids, idempotency_key=body.idempotency_key, created_by="api")
 
-    import threading
-    def _run():
-        done = 0
-        for pid in body.paper_ids:
-            _batch_progress[batch_id]["current"] = pid
-            _batch_progress[batch_id]["items"][pid] = "converting"
+
+def _invoke_convert_one(paper_id: int, checkpoint=None) -> dict:
+    """Call _convert_one with the checkpoint kwarg; tolerate 1-arg test stubs."""
+    try:
+        return _convert_one(paper_id, checkpoint=checkpoint)
+    except TypeError as e:
+        msg = str(e)
+        if "checkpoint" in msg and "unexpected keyword" in msg:
+            return _convert_one(paper_id)
+        raise
+
+
+def _run_convert_task(task_id: int, batch_id: int, pids: list[int],
+                      manager) -> None:
+    started = tasks_service.start_task(db, int(task_id), manager.boot_id)
+    if not started.get("started"):
+        return
+    aborted = False
+    cancelled = False
+    try:
+        for idx, pid in enumerate(pids):
+            cp = manager.checkpoint(int(task_id))
+            if cp.get("stop"):
+                if cp.get("reason") in ("terminal", "lost", "missing"):
+                    aborted = True
+                    return
+                cancelled = True
+                _cancel_remaining_convert(task_id, pids[idx:])
+                break
+
+            def _start_mut(state, _pid=pid):
+                state["current"] = _pid
+                state.setdefault("items", {})[str(_pid)] = "converting"
+
+            _task_update(task_id, _start_mut,
+                         item_kwargs={"item_key": str(pid),
+                                      "status": "running",
+                                      "outcome": "converting",
+                                      "started": True},
+                         event_type="item_started",
+                         event_message=f"converting paper {pid}")
+
+            def _checkpoint(_tid=task_id):
+                c = manager.checkpoint(int(_tid))
+                if c.get("stop"):
+                    raise _TaskStopped(c.get("reason") or "stop")
+
             try:
-                r = _convert_one(pid)
-                _batch_progress[batch_id]["results"].append(
-                    {"paper_id": pid, **r})
-                _batch_progress[batch_id]["items"][pid] = r.get("status", "done")
-                if r.get("status") != "error":
-                    done += 1
+                r = _invoke_convert_one(pid, _checkpoint)
+                status = r.get("status", "done")
+                res_entry = {"paper_id": pid, **r}
+
+                def _ok_mut(state, _pid=pid, _status=status, _res=res_entry):
+                    state.setdefault("results", []).append(_res)
+                    state.setdefault("items", {})[str(_pid)] = _status
+                    if _status != "error":
+                        state["done"] = int(state.get("done") or 0) + 1
+                    state["current"] = None
+
+                _task_update(task_id, _ok_mut,
+                             item_kwargs={"item_key": str(pid),
+                                          "status": "succeeded",
+                                          "outcome": status, "result": r,
+                                          "finished": True},
+                             event_type="item_succeeded",
+                             event_message=f"paper {pid}: {status}")
+                md_path_out = r.get("md_path")
+                if md_path_out and Path(str(md_path_out)).is_file():
+                    try:
+                        tasks_service.add_artifact(
+                            db, int(task_id), kind="md", scope="final_asset",
+                            label=Path(str(md_path_out)).name,
+                            path=Path(str(md_path_out)), paper_id=pid)
+                    except Exception:
+                        pass
+            except _TaskStopped as stop:
+                reason = stop.reason
+                if reason in ("terminal", "lost", "missing"):
+                    aborted = True
+                    return
+                cancelled = True
+                def _stop_mut(state, _pid=pid):
+                    state.setdefault("results", []).append(
+                        {"paper_id": _pid, "status": "cancelled",
+                         "detail": "cancelled by user"})
+                    state.setdefault("items", {})[str(_pid)] = "cancelled"
+                    state["current"] = None
+                _task_update(task_id, _stop_mut,
+                             item_kwargs={"item_key": str(pid),
+                                          "status": "cancelled",
+                                          "outcome": "cancelled",
+                                          "reason": "cancelled by user",
+                                          "finished": True},
+                             event_type="item_cancelled",
+                             event_message=f"paper {pid}: cancelled",
+                             event_level="warn")
+                _cancel_remaining_convert(task_id, pids[idx + 1:])
+                break
             except HTTPException as e:
-                _batch_progress[batch_id]["results"].append(
-                    {"paper_id": pid, "status": "error",
-                     "detail": str(e.detail)[:150]})
-                _batch_progress[batch_id]["items"][pid] = "error"
-            _batch_progress[batch_id]["done"] = done
-            with db.tx() as c:
-                c.execute("UPDATE jobs SET detail=? WHERE id=?",
-                          (f"total={len(body.paper_ids)} done={done}", batch_id))
-        _batch_progress[batch_id]["current"] = None
-        _batch_progress[batch_id]["state"] = "done"
-        with db.tx() as c:
-            c.execute("UPDATE jobs SET status='done' WHERE id=?", (batch_id,))
+                detail = str(e.detail)[:150]
+                status_code = e.status_code
+                _record_convert_failure(task_id, pid, detail, status_code)
+            except Exception as e:
+                _record_convert_failure(task_id, pid,
+                                        f"{type(e).__name__}: {e}", 502)
+            done = int(tasks_service.get_task(db, int(task_id))["state"]
+                       .get("done") or 0)
+            try:
+                with db.tx() as c:
+                    c.execute("UPDATE jobs SET detail=? WHERE id=?",
+                              (f"total={len(pids)} done={done}", batch_id))
+            except Exception:
+                pass
+    except Exception as e:
+        try:
+            tasks_service.append_event(db, int(task_id), "task_error",
+                                       f"convert worker error: {type(e).__name__}: {e}",
+                                       level="error")
+        except Exception:
+            pass
+    finally:
+        if aborted:
+            return
+        task_now = tasks_service.get_task(db, int(task_id))
+        if task_now["status"] in tasks_service.TERMINAL_STATUSES:
+            return
+        state_now = dict(task_now.get("state") or {})
+        state_now["current"] = None
+        state_now["state"] = "done"
+        cancelled = cancelled or bool(task_now.get("cancel_requested")) \
+            or task_now["status"] == "cancelled"
+        try:
+            tasks_service.update_state(db, int(task_id), state_now, merge=False)
+        except Exception:
+            pass
+        items = tasks_service.list_items(db, int(task_id))
+        if cancelled:
+            final_status = "cancelled"
+            code, msg = "", ""
+        else:
+            final_status = tasks_service.derive_terminal_status(items)
+            code, msg = "", ""
+        results = list(state_now.get("results") or [])
+        result = {
+            "total": int(state_now.get("total") or len(pids)),
+            "done": int(state_now.get("done") or 0),
+            "cancelled": cancelled,
+            "converted": sum(1 for r in results
+                             if r.get("status") not in ("error", "cancelled")),
+            "failed": sum(1 for r in results if r.get("status") == "error"),
+            "results": results,
+        }
+        fin = tasks_service.finish_task(
+            db, int(task_id), final_status, result=result,
+            worker_id=manager.boot_id, error_code=code, error_message=msg,
+            cancelled=cancelled,
+            event_level="info" if final_status in ("succeeded", "cancelled") else "warn",
+            sync_job_status="done",
+            sync_job_detail=f"total={len(pids)} done={result['done']}")
+        if fin.get("ok"):
+            _task_finalize_manifest(task_id)
 
-    th = threading.Thread(target=_run, daemon=True)
-    _batch_threads.append(th)
-    th.start()
-    return {"batch_id": batch_id, "results": []}
+
+def _cancel_remaining_convert(task_id: int, pids: list[int]) -> None:
+    def _mut(state):
+        state["current"] = None
+        for pid in pids:
+            state.setdefault("results", []).append(
+                {"paper_id": pid, "status": "cancelled",
+                 "detail": "cancelled before start"})
+            state.setdefault("items", {})[str(pid)] = "cancelled"
+    _task_update(task_id, _mut)
+    for pid in pids:
+        try:
+            tasks_service.update_item(
+                db, int(task_id), item_key=str(pid), status="cancelled",
+                outcome="cancelled", reason="cancelled before start",
+                finished=True, event_type="item_cancelled",
+                event_message=f"paper {pid}: cancelled", event_level="warn")
+        except Exception:
+            pass
 
 
-@app.get("/api/batch-progress/{batch_id}")
+def _record_convert_failure(task_id: int, pid: int, detail: str,
+                            status_code: int) -> None:
+    res_entry = {"paper_id": pid, "status": "error", "detail": detail,
+                 "http_status": status_code}
+
+    def _mut(state, _pid=pid, _res=res_entry):
+        state.setdefault("results", []).append(_res)
+        state.setdefault("items", {})[str(_pid)] = "error"
+        state["current"] = None
+
+    _task_update(task_id, _mut,
+                 item_kwargs={"item_key": str(pid), "status": "failed",
+                              "outcome": "error", "reason": detail,
+                              "result": res_entry, "finished": True},
+                 event_type="item_failed",
+                 event_message=f"paper {pid}: error {detail}",
+                 event_level="warn")
+
+
+@v1_router.get("/batch-progress/{batch_id}")
 def batch_progress(batch_id: int) -> dict:
-    """Poll batch conversion/acquisition progress (frontend calls every 2s).
-    In-memory entries carry their own state once the worker finishes."""
-    p = _batch_progress.get(batch_id)
-    if p is None:
-        # acquire-framework batches keep their own state (lithub/acquire/runner.py)
-        from .acquire import runner as _acquire_runner
-        p = _acquire_runner.progress(batch_id)
-    if not p:
-        row = db._conn.execute(
-            "SELECT status, detail FROM jobs WHERE id=?",
-            (batch_id,)).fetchone()
-        if row and row["status"] == "done":
-            return {"batch_id": batch_id, "state": "done", **_parse_progress(row["detail"])}
-        raise HTTPException(404, f"batch {batch_id} not found")
-    return {"batch_id": batch_id, "state": p.get("state", "running"), **p}
+    """Poll legacy batch progress (conversion/acquisition), synthesised from
+    the persistent task row (works after a service restart)."""
+    task = None
+    try:
+        task = tasks_service.resolve_task(db, int(batch_id))
+    except Exception:
+        task = None
+    if task is not None:
+        if task["task_type"] == "acquire":
+            from .acquire import runner as _acquire_runner
+            p = _acquire_runner.progress(batch_id, db=db)
+            if p is not None:
+                p["batch_id"] = batch_id
+                return p
+        if task["task_type"] == "cdp_batch":
+            return _cdp_progress_payload(task, batch_id)
+        p = _progress_payload_from_task(task)
+        p["batch_id"] = batch_id
+        return p
+    row = db._conn.execute(
+        "SELECT status, detail FROM jobs WHERE id=?",
+        (batch_id,)).fetchone()
+    if row and row["status"] == "done":
+        return {"batch_id": batch_id, "state": "done", **_parse_progress(row["detail"])}
+    raise HTTPException(404, f"batch {batch_id} not found")
 
 
 def _parse_progress(detail: str) -> dict:
@@ -941,16 +1189,99 @@ def _parse_progress(detail: str) -> dict:
             "done": int(m.group(2)) if m else 0}
 
 
-@app.post("/api/convert/{paper_id:int}")
+@v1_router.post("/convert/{paper_id:int}")
 def convert_to_md(paper_id: int) -> dict:
-    return _convert_one(paper_id)
+    return _convert_single_inline(paper_id)
 
 
-def _convert_one(paper_id: int) -> dict:
+def _convert_single_inline(paper_id: int) -> dict:
+    """Synchronous single-paper conversion recorded as a one-item task."""
+    _paper_or_404(paper_id)
+    manager = _task_manager()
+    st = _make_convert_state([paper_id])
+    task, reused = tasks_service.create_task(
+        db, task_type="convert_md", params={"paper_ids": [paper_id]},
+        items=[{"item_key": str(paper_id), "paper_id": paper_id,
+                "item_type": "paper"}],
+        created_by="api")
+    task_id = int(task["id"])
+    if reused:
+        if task["status"] in ("succeeded", "partial") and \
+                (task.get("result") or {}).get("results"):
+            return (task["result"]["results"][0])
+    started = tasks_service.start_task(db, task_id, manager.boot_id)
+    if not started.get("started"):
+        raise HTTPException(409, "task is already running or cancelled")
+
+    def _checkpoint():
+        c = manager.checkpoint(task_id)
+        if c.get("stop"):
+            raise _TaskStopped(c.get("reason") or "stop")
+
+    def _mut_single(state, status):
+        state["current"] = None
+        state["state"] = "done"
+        state.setdefault("items", {})[str(paper_id)] = status
+        state["done"] = 1 if status != "error" else 0
+
+    try:
+        r = _invoke_convert_one(paper_id, _checkpoint)
+        status = r.get("status", "done")
+        _task_update(task_id, lambda state: _mut_single(state, status),
+                     item_kwargs={"item_key": str(paper_id),
+                                  "status": "succeeded", "outcome": status,
+                                  "result": r, "finished": True},
+                     event_type="item_succeeded",
+                     event_message=f"paper {paper_id}: {status}")
+        res = {"paper_id": paper_id, **r}
+        fin = tasks_service.finish_task(
+            db, task_id, "succeeded", result={"results": [res], **res},
+            worker_id=manager.boot_id,
+            sync_job_status="done", sync_job_detail=f"total=1 done=1")
+        if fin.get("ok"):
+            _task_finalize_manifest(task_id)
+        return r
+    except _TaskStopped as stop:
+        if stop.reason in ("terminal", "lost", "missing"):
+            raise HTTPException(409, "task was interrupted or cancelled")
+        _task_update(task_id, lambda state: _mut_single(state, "cancelled"),
+                     item_kwargs={"item_key": str(paper_id),
+                                  "status": "cancelled",
+                                  "outcome": "cancelled", "finished": True},
+                     event_type="item_cancelled",
+                     event_message=f"paper {paper_id}: cancelled",
+                     event_level="warn")
+        tasks_service.finish_task(
+            db, task_id, "cancelled", result={"cancelled": True},
+            worker_id=manager.boot_id, cancelled=True,
+            sync_job_status="done", sync_job_detail="cancelled")
+        raise HTTPException(409, "conversion cancelled")
+    except HTTPException as e:
+        detail = str(e.detail)[:150]
+        _task_update(task_id, lambda state: _mut_single(state, "error"),
+                     item_kwargs={"item_key": str(paper_id),
+                                  "status": "failed", "outcome": "error",
+                                  "reason": detail, "finished": True},
+                     event_type="item_failed",
+                     event_message=f"paper {paper_id}: error {detail}",
+                     event_level="warn")
+        tasks_service.finish_task(
+            db, task_id, "failed", result={"error": detail},
+            worker_id=manager.boot_id, error_code="CONVERT_FAILED",
+            error_message=detail,
+            sync_job_status={501: "not_configured", 422: "bad_source_pdf"}
+            .get(e.status_code, "error"), sync_job_detail=detail)
+        raise
+
+
+def _convert_one(paper_id: int, *, checkpoint=None) -> dict:
     """MinerU PDF->MD conversion - full loop: submit, poll, download, EXTRACT,
-    land {title}.md + images in data/mineru (title-named, phase-8 rule),
-    update files table and FTS. The zip is an intermediate product - never
-    indexed into the library."""
+    land {md} in data/mineru, update files table and FTS. The zip is an
+    intermediate product - never indexed into the library.
+
+    ``checkpoint`` (optional callable) is consulted on each MinerU poll; it
+    may raise to abort on task cancellation / lost lease.
+    """
     from . import managed_v2 as mv2
     from .connectors.mineru import MineruClient
     row = _paper_or_404(paper_id)
@@ -963,7 +1294,8 @@ def _convert_one(paper_id: int) -> dict:
         # zip lands in a scratch area (intermediate product, NOT the library)
         scratch = cfg.root / "data" / "mineru_zip"
         # the title lets a >200-page volume be narrowed to its own chapter
-        zip_path = client.wait_and_download(p, scratch, title=row["title"])
+        zip_path = client.wait_and_download(p, scratch, title=row["title"],
+                                            tick=checkpoint)
         landed = _land_mineru(zip_path, paper_id)
         job_id = db.create_job(
             "convert_md", paper_id, "done",
@@ -978,6 +1310,8 @@ def _convert_one(paper_id: int) -> dict:
         except Exception:
             pass
         return {"status": "converted", "zip": str(zip_path), "job_id": job_id, **landed}
+    except _TaskStopped:
+        raise
     except Exception as e:
         from .connectors.base import NotConfigured, PdfIncomplete
         msg = str(e)
@@ -998,7 +1332,12 @@ def _convert_one(paper_id: int) -> dict:
 
 
 def _land_mineru(zip_path: Path, paper_id: int) -> dict:
-    """Extract the MinerU zip and land artifacts title-named (phase-8 §1.1)."""
+    """Extract the MinerU zip and land artifacts through AssetStore (v2).
+
+    New schema-v2 content uses content-addressed ``{asset_id}.md`` and
+    ``{asset_id}_images/`` directories; old databases keep the phase-8
+    title-named mirror path through managed_v2 for backwards compatibility.
+    """
     from . import managed_v2 as mv2
     import tempfile, zipfile
     with tempfile.TemporaryDirectory() as td:
@@ -1011,38 +1350,56 @@ def _land_mineru(zip_path: Path, paper_id: int) -> dict:
         src_md = md_files[0]
         img_dir = src_md.parent / "images"
         images = sorted(img_dir.glob("*")) if img_dir.is_dir() else []
-        landed = mv2.land_mineru_artifacts(cfg, db, paper_id, src_md, images)
-    # index into files table: md row + image rows (rel_path keeps the
-    # images/{name} contract used by /api/papers/{id}/images/{name}).
-    # Long UNC paths: glob() returns plain-form paths that Windows cannot
-    # open past MAX_PATH — re-wrap ONLY genuinely long ones with \\?\
-    from . import managed_v2 as _mv2
+        if not db.is_v2:
+            landed = mv2.land_mineru_artifacts(cfg, db, paper_id, src_md, images)
+            # legacy path below indexed files rows separately
+            from . import managed_v2 as _mv2
+            def _lp(p: Path) -> Path:
+                s = str(p)
+                return Path(_mv2._to_long_path(s)) if len(s) > 250 else p
+            ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            md_path = _lp(Path(str(landed["md_path"])))
+            db.upsert_file(paper_id, "md", md_path,
+                           Path(landed["md_path"]).name,
+                           imp.sha256_of(md_path), md_path.stat().st_size, ts)
+            if landed["image_dir"]:
+                for img in sorted(Path(str(landed["image_dir"])).glob("*")):
+                    lp = _lp(img)
+                    db.upsert_file(paper_id, "image", lp, f"images/{img.name}",
+                                   imp.sha256_of(lp), lp.stat().st_size, ts)
+            db.set_status(paper_id, md_status="available")
+            md_text = md_path.read_text(encoding="utf-8", errors="replace")
+            db.reindex_fts(paper_id, md_body=md_text[:imp.FTS_MD_LIMIT])
+            return landed
+        # v2: AssetStore md_reconvert writes immutable asset files + components
+        from .asset_store import AssetStore, state_aware_call
+        md_text = src_md.read_text(encoding="utf-8", errors="replace")
+        img_map = {f"images/{p.name}": p for p in images if p.is_file()}
+        zip_sha = imp.sha256_of(zip_path)
+        store = AssetStore(cfg, db)
+        res = state_aware_call(
+            db, paper_id, "md", f"convert:{paper_id}:{zip_sha}",
+            lambda ik: store.md_reconvert(
+                paper_id=paper_id, md_text=md_text, images=img_map,
+                source="mineru", idempotency_key=ik,
+                caller_id="convert-api"))
+        md_path = Path(str(res.get("origin_path") or res["path"]))
+        image_dir = None
+        if res.get("images"):
+            image_dir = cfg.root / "data" / "mineru" / f"{res['md_asset_id']}_images"
+        return {"md_path": md_path, "image_dir": image_dir,
+                "images": int(res.get("images") or 0),
+                "asset_id": res.get("md_asset_id"),
+                "link_id": res.get("link_id"),
+                "components": res.get("components") or []}
 
-    def _lp(p: Path) -> Path:
-        s = str(p)
-        return Path(_mv2._to_long_path(s)) if len(s) > 250 else p
 
-    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    md_path = _lp(Path(str(landed["md_path"])))
-    db.upsert_file(paper_id, "md", md_path, Path(landed["md_path"]).name,
-                   imp.sha256_of(md_path), md_path.stat().st_size, ts)
-    if landed["image_dir"]:
-        for img in sorted(Path(str(landed["image_dir"])).glob("*")):
-            lp = _lp(img)
-            db.upsert_file(paper_id, "image", lp, f"images/{img.name}",
-                           imp.sha256_of(lp), lp.stat().st_size, ts)
-    db.set_status(paper_id, md_status="available")
-    md_text = md_path.read_text(encoding="utf-8", errors="replace")
-    db.reindex_fts(paper_id, md_body=md_text[:imp.FTS_MD_LIMIT])
-    return landed
-
-
-@app.get("/api/jobs")
+@v1_router.get("/jobs")
 def jobs(limit: int = Query(50, ge=1, le=500)) -> list[dict]:
     return db.list_jobs(limit)
 
 
-@app.get("/api/usage")
+@v1_router.get("/usage")
 def api_usage() -> dict:
     """Real API call counters (api_usage table) + quota reminders."""
     usage = db.api_usage_stats()
@@ -1060,64 +1417,15 @@ from . import classify as clf  # noqa: E402
 
 def _classify_and_set(paper_id: int, filename_stem: str,
                       md_text: str | None) -> None:
-    row = db.paper_row(paper_id) or {}
-    kind, conf, evidence = clf.classify_paper(
-        filename_stem, md_text, row.get("journal"),
-        has_title=bool(row.get("title")), has_doi=bool(row.get("doi")))
-    db.set_field(paper_id, "kind", kind, "heuristic", conf)
-    db.create_job("classify", paper_id, "done",
-                  f"kind={kind} conf={conf} evidence={';'.join(evidence)}")
+    importing_service.classify_and_set(db, paper_id, filename_stem, md_text)
 
 
 def _smart_title_fixup(paper_id: int, stem: str) -> None:
-    """BibTeX-style filename or truncation: never keep the author/garbage as
-    title; try fuzzy completion via Crossref/OpenAlex with threshold."""
-    from .connectors import crossref as cr, openalex as oa
-
-    row = db.paper_row(paper_id) or {}
-    bib = clf.parse_bibtex_filename(stem)
-    truncated = clf.detect_truncation(stem)
-    if bib:
-        # author/year/journal/volume/article recorded; title CLEARED
-        db.set_field(paper_id, "title", "", "filename", 0.0) if False else None
-        with db.tx() as c:
-            c.execute("UPDATE papers SET title=NULL WHERE id=?", (paper_id,))
-            c.execute("DELETE FROM metadata_provenance WHERE paper_id=? AND "
-                      "field='title'", (paper_id,))
-        db.set_field(paper_id, "year", bib["year"], "filename", 0.6)
-        db.set_field(paper_id, "journal", bib["journal"], "filename", 0.6)
-        db.set_field(paper_id, "volume", bib["volume"], "filename", 0.6)
-        db.set_field(paper_id, "authors", [bib["author"]], "filename", 0.6)
-        db.create_job("bibtex_name", paper_id, "done",
-                      f"author={bib['author']} year={bib['year']} "
-                      f"journal={bib['journal']} vol={bib['volume']} "
-                      f"article={bib['article']} (title withheld)")
-        fragment, extra = "", {"author": bib["author"].strip(),
-                               "year": bib["year"],
-                               "journal": bib["journal"]}
-    elif truncated:
-        db.set_field(paper_id, "title", stem, "filename", 0.25)
-        db.create_job("title_truncated", paper_id, "done",
-                      f"stem_len={len(stem)}")
-        fragment, extra = stem[:80], {}
-    else:
-        return
-    title, meta = clf.fuzzy_complete_title(db, _NS(cr, oa), fragment, extra)
-    if title:
-        db.set_field(paper_id, "title", title, meta["source"],
-                     meta["confidence"])
-        db.create_job("fuzzy_title", paper_id, "done",
-                      f"via={meta['source']} conf={meta['confidence']}")
-    else:
-        db.create_job("fuzzy_title", paper_id, "no_match",
-                      "no candidate above threshold")
+    importing_service.smart_title_fixup(db, paper_id, stem)
 
 
 def _NS(cr, oa):
-    class _C:
-        pass
-    c = _C(); c.crossref = cr; c.openalex = oa
-    return c
+    return importing_service._NS(cr, oa)
 
 
 # ------------------------- review / confirm flow ----------------------------
@@ -1141,7 +1449,7 @@ def _current_value(paper: dict, field: str):
     return paper.get(field)
 
 
-@app.get("/api/review/queue")
+@v1_router.get("/review/queue")
 def review_queue(max_conf: float = Query(0.75, ge=0.0, le=1.0),
                  limit: int = Query(100, ge=1, le=1000)) -> dict:
     """Papers whose metadata still needs human confirmation.
@@ -1174,7 +1482,7 @@ def review_queue(max_conf: float = Query(0.75, ge=0.0, le=1.0),
     return {"count": len(items), "max_conf": max_conf, "items": items}
 
 
-@app.post("/api/review/{paper_id:int}")
+@v1_router.post("/review/{paper_id:int}")
 def review_decide(paper_id: int, decisions: list[ReviewDecision]) -> dict:
     """Apply human decisions; every write lands as source='manual' (1.0) and
     can never be overwritten by automatic sources again.
@@ -1216,78 +1524,56 @@ def review_decide(paper_id: int, decisions: list[ReviewDecision]) -> dict:
     return {"paper_id": paper_id, "applied": applied}
 
 
-@app.get("/api/duplicates")
+@v1_router.get("/duplicates")
 def duplicates() -> dict:
-    return db.duplicate_report()
+    return merge_service.duplicate_report(db)
 
 
 # ----------------------- phase-2: duplicate handling ------------------------
 
-@app.get("/api/duplicates/papers")
+@v1_router.get("/duplicates/papers")
 def duplicates_papers(min_score: float = Query(0.65, ge=0.0, le=1.0),
                       limit: int = Query(200, ge=1, le=2000)) -> dict:
-    """Suspected same-work paper pairs (title similarity) for human merge.
-    same_doi pairs carry a keep-suggestion (phase-4 semi-auto)."""
-    pairs = db.suspected_pairs(min_score)
-    for p in pairs:
-        p["suggestion"] = db.keep_suggestion(p["a"], p["b"]) \
-            if p["same_doi"] else None
-    return {"count": len(pairs), "items": pairs[:limit]}
+    """Suspected same-work paper pairs (title similarity) for human merge."""
+    return merge_service.suspected_pairs(db, min_score, limit)
 
 
-@app.post("/api/duplicates/auto-merge")
+@v1_router.post("/duplicates/auto-merge")
 def duplicates_auto_merge() -> dict:
-    """One click: merge every same_doi suspected pair following the
-    keep-suggestion (existing /api/merge semantics: db-only, audited,
-    manual-protected, undoable)."""
-    pairs = db.suspected_pairs(0.65)
-    done, skipped, errors = [], [], []
-    for p in pairs:
-        if not p["same_doi"]:
-            continue
-        sug = db.keep_suggestion(p["a"], p["b"])
-        keep, drop = (p["a"], p["b"]) if sug["keep"] == "a" else (p["b"], p["a"])
-        try:
-            r = db.merge_papers(keep["id"], drop["id"])
-            done.append({"kept": r["kept"], "dropped": r["dropped"],
-                         "merge_log_id": r["merge_log_id"]})
-        except Exception as e:
-            errors.append({"pair": f"{p['a']['folder']} <-> {p['b']['folder']}",
-                           "detail": str(e)[:200]})
-    return {"merged": len(done), "skipped_non_doi": sum(
-                1 for p in pairs if not p["same_doi"]),
-            "results": done, "errors": errors}
+    """One click: merge every same_doi suspected pair following the keep-suggestion."""
+    return merge_service.auto_merge_same_doi(db)
 
 
-@app.post("/api/duplicates/files/auto-mark")
+@v1_router.post("/duplicates/files/auto-mark")
 def duplicates_files_auto_mark() -> dict:
     """Same-sha groups: keep one canonical file indexed, mark the rest
     'duplicate' (pure bookkeeping; nothing on disk changes)."""
-    return db.auto_mark_duplicate_files()
+    return merge_service.mark_duplicate_files(db)
 
 
-@app.post("/api/duplicates/files/rollback")
+@v1_router.post("/duplicates/files/rollback")
 def duplicates_files_rollback() -> dict:
     """Restore ALL 'duplicate' file marks to 'indexed' (undo auto-mark)."""
-    return db.rollback_duplicate_marks()
+    return merge_service.rollback_duplicate_marks(db)
 
 
-@app.get("/api/duplicates/versions")
+@v1_router.get("/duplicates/versions")
 def duplicates_versions() -> dict:
     """Papers holding multiple DIFFERENT pdf versions + primary suggestion."""
-    items = db.version_conflicts()
-    return {"count": len(items), "items": items}
+    return merge_service.version_conflicts(db)
 
 
-@app.get("/api/merges")
+@v1_router.get("/merges")
 def merges(limit: int = Query(50, ge=1, le=500)) -> list[dict]:
-    return db.list_merges(limit)
+    return merge_service.list_merges(db, limit)
 
 
-@app.post("/api/merge/undo/{merge_log_id}")
+@v1_router.post("/merge/undo/{merge_log_id}")
 def merge_undo(merge_log_id: int) -> dict:
     try:
-        return db.undo_merge(merge_log_id)
+        _task, result = operations_service.run_undo_merge(
+            cfg, db, _task_manager(), merge_log_id, created_by="api")
+        return result
     except KeyError:
         raise HTTPException(404, f"merge_log {merge_log_id} not found")
     except ValueError as e:
@@ -1301,7 +1587,7 @@ class BatchReviewBody(BaseModel):
     max_conf: float = Field(0.75, ge=0.0, le=1.0)
 
 
-@app.post("/api/review/batch")
+@v1_router.post("/review/batch")
 def review_batch(body: BatchReviewBody) -> dict:
     """Batch confirmation (phase-4): whole-paper mode confirms every
     below-threshold field of the given papers as manual; source mode
@@ -1350,7 +1636,7 @@ def review_batch(body: BatchReviewBody) -> dict:
 
 # ----------------- phase-6 rework: existing-library re-identify ----------------
 
-@app.post("/api/reclassify")
+@v1_router.post("/reclassify")
 def reclassify_library() -> dict:
     """Batch re-run classify + bibtex/truncation/fuzzy title on ALL papers.
     Provenance rules unchanged: manual fields are never touched; results
@@ -1453,14 +1739,13 @@ class AcquireBatchBody(BaseModel):
     #: which acquisition chain to run (GET /api/acquire/chains). Absent = the
     #: legacy OA-then-CDP loop below, unchanged.
     chain: str | None = None
-    #: the asking page's UI build, only read for chains that run their own
-    #: batch (the CDP chain refuses a page that cannot show its panel)
-    ui: str | None = None
+    chains: list[str] | None = Field(None, min_length=1, max_length=32)
+    idempotency_key: str | None = None
 
 
-# ------------- 设置:项目里全部开关,由用户在页面上决定 -------------
+# ------------- 设置:项目里全部开关,由用户在界面上决定 -------------
 # 纪律(用户 2026-12-07):启用 / 禁用不替用户决定。每个开关在 lithub/settings.py
-# (或链路的 SWITCHES)里登记一次,页面的「设置」窗口照它生成控件。
+# (或链路的 SWITCHES)里登记一次,app 窗口的「设置」自动生成控件。
 
 class SettingsBody(BaseModel):
     #: {配置键: 新值}。只接受登记过的开关;没登记的键如实拒绝,不悄悄写进配置
@@ -1491,47 +1776,44 @@ def _settings_note(action: str, keys: list[str], values: dict | None = None) -> 
         pass
 
 
-@app.get("/api/settings")
+@v1_router.get("/settings")
 def settings_get() -> dict:
-    """页面「设置」窗口的内容:全部开关(按分组),各带当前值、默认值与默认值的来历。"""
-    from . import settings as settings_mod
-    return settings_mod.snapshot(cfg)
+    """「设置」窗口的内容:全部开关(按分组),各带当前值、默认值与默认值的来历。"""
+    return settings_service.snapshot(cfg)
 
 
-@app.post("/api/settings")
+@v1_router.post("/settings")
 def settings_apply(body: SettingsBody) -> dict:
     """「应用 / 保存」:把改动写进 config/config.local.json(先留一份备份)并立即生效,
     不用重启服务。先整体校验——有一项不合法就一项都不写,原因在 rejected 里逐项给出
     {键: 原因}(所以校验失败也回 200:这不是传输错误,窗口要把原因标在对应控件旁边)。
     响应的其余部分与 GET 相同;其中的 errors 始终只是「开关没加载出来」的列表。"""
-    from . import settings as settings_mod
     try:
-        r = settings_mod.apply(cfg, body.values)
+        r = settings_service.apply(cfg, body.values)
     except ValueError as e:              # 配置文件本身不是合法 JSON 等
         raise HTTPException(400, str(e))
     except OSError as e:
         raise HTTPException(500, f"写入配置失败:{type(e).__name__}: {e}")
     if r["ok"]:
         _settings_note("已应用", r["ok"], body.values)
-    return {**settings_mod.snapshot(cfg), "applied": r["ok"], "rejected": r["errors"]}
+    return {**settings_service.snapshot(cfg), "applied": r["ok"], "rejected": r["errors"]}
 
 
-@app.post("/api/settings/reset")
+@v1_router.post("/settings/reset")
 def settings_reset(body: SettingsResetBody) -> dict:
     """「恢复默认」:把这些键从本地配置里删掉,回到登记时声明的默认行为。"""
-    from . import settings as settings_mod
     try:
-        r = settings_mod.reset(cfg, body.keys)
+        r = settings_service.reset(cfg, body.keys)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except OSError as e:
         raise HTTPException(500, f"写入配置失败:{type(e).__name__}: {e}")
     if r["ok"]:
         _settings_note("已恢复默认", r["ok"], {})
-    return {**settings_mod.snapshot(cfg), "applied": r["ok"], "rejected": r["errors"]}
+    return {**settings_service.snapshot(cfg), "applied": r["ok"], "rejected": r["errors"]}
 
 
-@app.get("/api/acquire/chains")   # static path BEFORE /api/acquire/{paper_id}
+@v1_router.get("/acquire/chains")   # static path BEFORE /api/acquire/{paper_id}
 def acquire_chains() -> dict:
     """The registered acquisition chains for the page's chain selector.
 
@@ -1545,14 +1827,14 @@ def acquire_chains() -> dict:
         chains = []
         errors = [{"file": "lithub/acquire",
                    "error": f"{type(e).__name__}: {e}"}]
-    return {"chains": [acquire.describe(c, cfg) for c in chains],
+    return {"chains": [dict(acquire.describe(c, cfg), server_plan=True) for c in chains],
             "default_chain": cfg.get("acquire.default_chain") or "multisource",
             "fallback": bool(cfg.get("acquire.fallback", True)),
             "extensions_dir": str(acquire.registry.extensions_dir(cfg)),
             "errors": errors}
 
 
-@app.post("/api/acquire/batch")   # static path BEFORE /api/acquire/{paper_id}
+@v1_router.post("/acquire/batch")   # static path BEFORE /api/acquire/{paper_id}
 def acquire_batch(body: AcquireBatchBody) -> dict:
     """Batch acquisition in a background thread. Progress: GET
     /api/batch-progress/{batch_id} (same poll endpoint as batch MD
@@ -1562,79 +1844,228 @@ def acquire_batch(body: AcquireBatchBody) -> dict:
     acquire framework (lithub/acquire) - every file passes the same
     completeness / is-this-the-paper gate before it is landed. Without it:
     the legacy OA-then-CDP loop, unchanged."""
-    if body.chain:
+    if body.chain or body.chains:
         return _start_chain_batch(body)
-    batch_id = db.create_job("batch_acquire", None, "running",
-                             f"total={len(body.paper_ids)} done=0")
-    _batch_progress[batch_id] = {
-        "total": len(body.paper_ids), "done": 0, "current": None,
-        "items": {pid: "queued" for pid in body.paper_ids}}
-    import threading
-    threading.Thread(
-        target=_acquire_batch_run,
-        args=(batch_id, list(body.paper_ids), body.convert),
-        daemon=True).start()
-    return {"batch_id": batch_id, "total": len(body.paper_ids),
-            "progress": f"/api/batch-progress/{batch_id}"}
+    return _start_legacy_acquire_batch(
+        body.paper_ids, bool(body.convert),
+        idempotency_key=body.idempotency_key, created_by="api")
 
 
-@app.post("/api/acquire/batch/{batch_id}/cancel")
+def _start_legacy_acquire_batch(paper_ids: list[int], convert: bool, *,
+                                idempotency_key: str | None = None,
+                                created_by: str = "api") -> dict:
+    pids = list(dict.fromkeys(int(p) for p in paper_ids))
+    st = {"total": len(pids), "done": 0, "current": None,
+          "items": {str(pid): "queued" for pid in pids},
+          "state": "running", "cancelled": False}
+    task, reused = tasks_service.create_task(
+        db, task_type="acquire_legacy",
+        params={"paper_ids": pids, "convert": bool(convert)},
+        items=[{"item_key": str(pid), "paper_id": pid, "item_type": "paper"}
+               for pid in pids],
+        idempotency_key=idempotency_key, created_by=created_by,
+        legacy_job={"kind": "batch_acquire", "status": "running",
+                    "detail": f"total={len(pids)} done=0", "state": st})
+    task_id = int(task["id"])
+    batch_id = task.get("legacy_job_id") or task_id
+    if reused:
+        return {"batch_id": batch_id, "total": len(pids),
+                "progress": f"/api/batch-progress/{batch_id}",
+                "task_id": task_id, "reused": True, "state": task["status"]}
+    manager = _task_manager()
+    manager.spawn(task_id, _acquire_batch_run,
+                  args=(task_id, batch_id, pids, bool(convert), manager),
+                  name=f"acquire-legacy-{batch_id}")
+    return {"batch_id": batch_id, "total": len(pids),
+            "progress": f"/api/batch-progress/{batch_id}", "task_id": task_id}
+
+
+@v1_router.post("/acquire/batch/{batch_id}/cancel")
 def acquire_batch_cancel(batch_id: int) -> dict:
-    """Stop a chain-framework batch: the paper being fetched is finished, the
+    """Stop an acquisition batch: the paper being fetched is finished, the
     rest are marked `cancelled`. (CDP batches have their own 「结束整批」
     button in the task panel and are not stopped here.)"""
-    from .acquire import runner as _acquire_runner
-    if not _acquire_runner.cancel(batch_id):
+    task = tasks_service.resolve_task(db, int(batch_id))
+    if not task or task["task_type"] not in ("acquire", "acquire_legacy") \
+            or task["status"] not in tasks_service.ACTIVE_STATUSES:
         raise HTTPException(404, f"batch {batch_id} is not running")
-    return {"batch_id": batch_id, "state": "cancelling"}
+    res = _task_manager().request_cancel(int(task["id"]))
+    if not res.get("ok"):
+        raise HTTPException(404, f"batch {batch_id} is not running")
+    return {"batch_id": batch_id,
+            "state": "cancelled" if res.get("immediate") else "cancelling"}
 
 
-def _acquire_batch_run(batch_id: int, paper_ids: list[int], convert: bool) -> None:
+def _acquire_batch_run(task_id: int, batch_id: int, paper_ids: list[int],
+                       convert: bool, manager) -> None:
+    started = tasks_service.start_task(db, int(task_id), manager.boot_id)
+    if not started.get("started"):
+        return
     done = 0
-    for pid in paper_ids:
-        _batch_progress[batch_id]["current"] = pid
-        _batch_progress[batch_id]["items"][pid] = "acquiring"
+    aborted = False
+    cancelled = False
+
+    def _set(pid: int, display: str, item_status: str, *, outcome: str,
+             reason: str = "", current: Any = _UNSET, inc_done: bool = False):
+        nonlocal done
+        if inc_done:
+            done += 1
+
+        def mut(state, _pid=str(pid), _display=display, _current=current):
+            state["items"][_pid] = _display
+            if _current is not _UNSET:
+                state["current"] = _current
+            state["done"] = done
+            if _display == "cancelled":
+                state["cancelled"] = True
+
+        upd: dict[str, Any] = {"item_key": str(pid), "status": item_status,
+                               "outcome": outcome, "finished": True}
+        if reason:
+            upd["reason"] = reason
+        _task_update(task_id, mut, item_kwargs=upd,
+                     event_type=("item_succeeded" if item_status == "succeeded"
+                                 else "item_failed" if item_status == "failed"
+                                 else "item_cancelled"),
+                     event_message=f"paper {pid}: {display}",
+                     event_level="info" if item_status == "succeeded" else "warn")
+
+    try:
+        for idx, pid in enumerate(paper_ids):
+            cp = manager.checkpoint(int(task_id))
+            if cp.get("stop"):
+                if cp.get("reason") in ("terminal", "lost", "missing"):
+                    aborted = True
+                    return
+                cancelled = True
+                for rest in paper_ids[idx:]:
+                    _set(rest, "cancelled", "cancelled", outcome="cancelled",
+                         reason="cancelled before start", current=None)
+                break
+            _set(pid, "acquiring", "running", outcome="acquiring",
+                 current=pid)
+            try:
+                row = db.paper_row(pid)
+                if not row:
+                    st = "not_found"
+                elif row["pdf_status"] == "available":
+                    st = "already_available"
+                elif not row.get("doi"):
+                    st = "no_doi"
+                else:
+                    r = _try_acquire(pid, row["doi"], row)
+                    st = r.get("status", "error")
+                    if st == "downloaded" and convert and \
+                            db.paper_row(pid)["md_status"] != "available":
+                        def _cp():
+                            c = manager.checkpoint(int(task_id))
+                            if c.get("stop"):
+                                raise _TaskStopped(c.get("reason") or "stop")
+                        try:
+                            _invoke_convert_one(pid, _cp)
+                        except _TaskStopped as stop:
+                            if stop.reason in ("terminal", "lost", "missing"):
+                                aborted = True
+                                return
+                            cancelled = True
+                            _set(pid, "cancelled", "cancelled",
+                                 outcome="cancelled", reason="cancelled by user",
+                                 current=None)
+                            for rest in paper_ids[idx + 1:]:
+                                _set(rest, "cancelled", "cancelled",
+                                     outcome="cancelled",
+                                     reason="cancelled before start", current=None)
+                            break
+                        except HTTPException:
+                            pass
+                cp = manager.checkpoint(int(task_id))
+                if cp.get("stop") and cp.get("reason") in (
+                        "terminal", "lost", "missing"):
+                    aborted = True
+                    return
+                inc = st not in ("error", "not_found", "no_doi")
+                item_ok = st in ("downloaded", "already_available")
+                _set(pid, st, "succeeded" if item_ok else "failed",
+                     outcome=st, current=None, inc_done=inc)
+            except HTTPException as e:
+                st = f"error: {str(e.detail)[:80]}"
+                _set(pid, st, "failed", outcome="error", reason=st,
+                     current=None, inc_done=True)
+            except Exception as e:
+                st = f"error: {str(e)[:80]}"
+                _set(pid, st, "failed", outcome="error", reason=st,
+                     current=None, inc_done=True)
+            try:
+                with db.tx() as c:
+                    if task_has_legacy_job(task_id):
+                        c.execute("UPDATE jobs SET detail=? WHERE id=?",
+                                  (f"total={len(paper_ids)} done={done}",
+                                   batch_id))
+            except Exception:
+                pass
+    finally:
+        if aborted:
+            return
+        task_now = tasks_service.get_task(db, int(task_id))
+        if task_now["status"] in tasks_service.TERMINAL_STATUSES:
+            return
+        state_now = dict(task_now.get("state") or {})
+        state_now["current"] = None
+        state_now["state"] = "done"
+        cancelled = cancelled or bool(task_now.get("cancel_requested"))
         try:
-            row = db.paper_row(pid)
-            if not row:
-                st = "not_found"
-            elif row["pdf_status"] == "available":
-                st = "already_available"
-            elif not row.get("doi"):
-                st = "no_doi"
-            else:
-                r = _try_acquire(pid, row["doi"], row)
-                st = r.get("status", "error")
-                if st == "downloaded" and convert and \
-                        db.paper_row(pid)["md_status"] != "available":
-                    try:
-                        _convert_one(pid)
-                    except HTTPException:
-                        pass
-            if st not in ("error", "not_found", "no_doi"):
-                done += 1
-        except HTTPException as e:
-            st = f"error: {str(e.detail)[:80]}"
-        except Exception as e:
-            st = f"error: {str(e)[:80]}"
-        _batch_progress[batch_id]["items"][pid] = st
-        _batch_progress[batch_id]["done"] = done
-        db._conn.execute(
-            "UPDATE jobs SET detail=? WHERE id=?",
-            (f"total={len(paper_ids)} done={done}", batch_id))
-        db._conn.commit()
-    _batch_progress[batch_id]["current"] = None
-    _batch_progress[batch_id]["state"] = "done"
-    db._conn.execute("UPDATE jobs SET status='done' WHERE id=?", (batch_id,))
-    db._conn.commit()
+            tasks_service.update_state(db, int(task_id), state_now, merge=False)
+        except Exception:
+            pass
+        items = tasks_service.list_items(db, int(task_id))
+        final_status = ("cancelled" if cancelled
+                        else tasks_service.derive_terminal_status(items))
+        result = {"total": len(paper_ids), "done": done,
+                  "cancelled": cancelled,
+                  "items": dict(state_now.get("items") or {})}
+        fin = tasks_service.finish_task(
+            db, int(task_id), final_status, result=result,
+            worker_id=manager.boot_id, cancelled=cancelled,
+            sync_job_status="done",
+            sync_job_detail=f"total={len(paper_ids)} done={done}")
+        if fin.get("ok"):
+            _task_finalize_manifest(task_id)
 
 
-def _start_chain_batch(body: AcquireBatchBody) -> dict:
+def task_has_legacy_job(task_id: int) -> bool:
+    row = db._conn.execute("SELECT legacy_job_id FROM tasks WHERE id=?",
+                           (int(task_id),)).fetchone()
+    return bool(row and row["legacy_job_id"] is not None)
+
+
+def _acquisition_plan(names, ids, convert, key, created_by, retry_of=None):
+    from . import acquire
+    from .services.acquisition import start_plan
+    if (not isinstance(names, list) or len(names) > 32 or not names or
+            any(not isinstance(n, str) or not n or acquire.get(n, cfg) is None for n in names)):
+        raise tasks_service.TaskInvalid("获取链路列表为空或含有未注册的链路")
+
+    def launch(name, group, child_key):
+        return _start_chain_batch(AcquireBatchBody(
+            paper_ids=group, chain=name, convert=convert,
+            idempotency_key=child_key), created_by=created_by)
+    return start_plan(db, _task_manager(), names, ids, launch, created_by=created_by,
+                      key=key, convert=convert, retry_of=retry_of)
+
+
+def _start_chain_batch(body: AcquireBatchBody, *,
+                       created_by: str = "api") -> dict:
     """POST /api/acquire/batch with a `chain`: run ONE named acquisition
     chain (lithub/acquire). The page sequences chains itself and calls this
     once per chain with the papers still missing a pdf."""
+    import inspect
     from . import acquire
     from .connectors.base import NotConfigured
+    if body.chains:
+        if body.chain:
+            raise HTTPException(422, "chain 和 chains 只能选一项")
+        return _acquisition_plan(body.chains, body.paper_ids, body.convert,
+                                 body.idempotency_key, created_by)
     chain = acquire.get(body.chain, cfg)
     if chain is None:
         raise HTTPException(404, (
@@ -1642,18 +2073,31 @@ def _start_chain_batch(body: AcquireBatchBody) -> dict:
             "GET /api/acquire/chains 列出全部已注册的链路"))
     try:
         if chain.EXECUTION == acquire.CHAIN:
-            return chain.run_batch(body.paper_ids, body.ui)
+            # Pass only the kwargs the chain's run_batch accepts so older
+            # hot-plug chains keep working; cdp's run_batch accepts both.
+            params = inspect.signature(chain.run_batch).parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD
+                             for p in params.values())
+            kwargs: dict[str, Any] = {}
+            if body.idempotency_key is not None and (
+                    accepts_kw or "idempotency_key" in params):
+                kwargs["idempotency_key"] = body.idempotency_key
+            if created_by != "api" and (
+                    accepts_kw or "created_by" in params):
+                kwargs["created_by"] = created_by
+            return chain.run_batch(body.paper_ids, **kwargs)
         return acquire.runner.start(
             chain, body.paper_ids, cfg=cfg, db=db, skip_group=SKIP_GROUP,
             convert_hook=_convert_one if body.convert else None,
-            log=lambda text: _append_batch_log(cfg, text))
+            log=lambda text: _append_batch_log(cfg, text),
+            idempotency_key=body.idempotency_key, created_by=created_by)
     except NotConfigured as e:
         job_id = db.create_job("batch_acquire", None, "not_configured",
                                f"chain={chain.NAME}: {e}"[:300])
         raise HTTPException(501, f"{e} (job #{job_id})")
 
 
-@app.post("/api/acquire/{paper_id}")
+@v1_router.post("/acquire/{paper_id}")
 def acquire_fulltext(paper_id: int,
                      convert: bool = Query(True)) -> dict:
     """DOI-driven acquisition: OA (Unpaywall) first, then the dedicated-CDP
@@ -1720,10 +2164,20 @@ def _try_acquire(paper_id: int, doi: str, row: dict) -> dict:
         tmp = cfg.root / "data" / "downloads" / row["folder"][:120] / "paper.pdf"
 
         def _register(dest: Path, **extra) -> dict:
-            final = mv2.land_pdf(cfg, db, paper_id, dest)   # -> {title}.pdf
-            db.upsert_file(paper_id, "pdf", final, final.name,
-                           imp.sha256_of(final), final.stat().st_size, "")
-            db.set_status(paper_id, pdf_status="available")
+            if db.is_v2:
+                from .asset_store import AssetStore
+                import uuid as _uuid
+                rr = AssetStore(cfg, db).redownload(
+                    paper_id=paper_id, source_path=dest,
+                    source_ref=str(extra.get("url") or "acquire"),
+                    idempotency_key=f"acquire:{paper_id}:{_uuid.uuid4().hex}",
+                    caller_id="acquire-api")
+                final = Path(str(rr.get("origin_path") or rr["path"]))
+            else:
+                final = mv2.land_pdf(cfg, db, paper_id, dest)   # -> {title}.pdf
+                db.upsert_file(paper_id, "pdf", final, final.name,
+                               imp.sha256_of(final), final.stat().st_size, "")
+                db.set_status(paper_id, pdf_status="available")
             return {"status": "downloaded", "via": "open_access",
                     "pdf_path": str(final), **extra}
 
@@ -1793,21 +2247,13 @@ def _verify_and_apply(paper_id: int) -> dict:
 # ------------- phase-8 §4: CDP batch download with per-domain gates -------
 
 class CdpBatchBody(BaseModel):
-    # 500 = same ceiling as delete-batch; a publisher group can exceed the old
-    # 100 and the UI sends the whole selection at once (2026-11-09: 249 papers
-    # from the "插件可下-待下载" group were rejected with 422).
     paper_ids: list[int] = Field(min_length=1, max_length=500)
-    #: the asking page's own UI build (from /api/version). Required: the
-    #: frontend has no build step, so a tab left open across a code change
-    #: keeps running the OLD js and would silently show none of the new
-    #: panel. On 2026-09-20 exactly that happened twice and looked like "you
-    #: changed nothing" - hence a hard refusal instead of a silent mismatch.
-    ui: str | None = None
+    idempotency_key: str | None = None
 
 
 _CDP_KINDS = ("article", "conference", "thesis")
-# batch_id -> runtime state (thread, events, per-item status)
-_cdp_batches: dict[int, dict] = {}
+#: how long a new CDP batch waits for the previous one to wind down
+_CDP_SINGLEFLIGHT_WAIT_S = 30.0
 
 
 def _append_batch_log(cfg_obj, text: str) -> None:
@@ -1852,69 +2298,386 @@ def _write_unsupported_report(cfg_obj, batch_id: int, st: dict) -> None:
         pass
 
 
-def _start_cdp_batch(paper_ids: list[int], ui: str | None) -> dict:
-    """Start ONE CDP batch: eligibility, single-flight, background worker.
+def _new_cdp_state(paper_ids: list[int]) -> dict:
+    """Serializable CDP batch state (persisted in tasks.state_json['cdp'])."""
+    return {
+        "total": len(paper_ids), "done": 0, "current": None,
+        "items": {int(pid): "queued" for pid in paper_ids},
+        "confirmed_domains": set(), "pending_domain": None, "pending_key": None,
+        "unsupported_seen": {}, "cancelled": False, "state": "running",
+        "pending": None, "skipped_paper": None, "skipped": [], "results": [],
+        "detail": "",
+    }
 
-    The whole body of POST /api/cdp/batch lives here so that the "cdp"
-    acquisition chain (lithub/acquire/chains/cdp.py) can start exactly the same
-    batch - the page's chain selector sequences chains, and a CDP batch must
-    keep every rule below whichever button started it.
 
-    Eligibility: kind in {article, conference, thesis} AND no pdf yet
-    (PPT/other kinds are never auto-downloaded). Runs in a background
-    thread; the FIRST visit to each publisher domain PAUSES until the
-    frontend confirms the human finished (or ruled out) the captcha —
-    even when no captcha is visible (phase-8 §4.2 hard requirement).
+def _cdp_state_from_json(raw: Any) -> dict:
+    st = _new_cdp_state([])
+    if not isinstance(raw, dict):
+        return st
+    st.update({k: v for k, v in raw.items() if k not in ("event", "panel_event")})
+    items = raw.get("items") if isinstance(raw.get("items"), dict) else {}
+    st["items"] = {}
+    for k, v in items.items():
+        try:
+            st["items"][int(k)] = v
+        except (TypeError, ValueError):
+            st["items"][k] = v
+    st["confirmed_domains"] = set(raw.get("confirmed_domains") or [])
+    st["skipped"] = list(raw.get("skipped") or [])
+    st["results"] = list(raw.get("results") or [])
+    st["unsupported_seen"] = dict(raw.get("unsupported_seen") or {})
+    st["pending"] = raw.get("pending") if isinstance(raw.get("pending"), dict) else None
+    st.setdefault("detail", "")
+    st["state"] = raw.get("state", "running")
+    return st
+
+
+def _cdp_state_to_json(st: dict) -> dict:
+    out = dict(st)
+    out["items"] = {str(k): v for k, v in (st.get("items") or {}).items()}
+    out["confirmed_domains"] = sorted(str(x) for x in
+                                      (st.get("confirmed_domains") or ()))
+    out.pop("event", None)
+    out.pop("panel_event", None)
+    return out
+
+
+def _cdp_task(ident: int) -> dict | None:
+    """Resolve a CDP batch by its external ``batch_id`` (legacy_job_id)."""
+    try:
+        task = tasks_service.resolve_task(db, int(ident))
+    except Exception:
+        return None
+    if task and task.get("task_type") == "cdp_batch":
+        return task
+    return None
+
+
+def _cdp_task_by_id(task_id: int) -> dict | None:
+    """Resolve a CDP task by internal ``tasks.id`` (workers/panel helpers).
+
+    Internal helpers must never go through the public batch-id resolver:
+    another task's legacy_job_id can equal this task's id.
+    """
+    try:
+        task = tasks_service.get_task(db, int(task_id))
+    except Exception:
+        return None
+    if task and task.get("task_type") == "cdp_batch":
+        return task
+    return None
+
+
+def _cdp_load(task_or_ident) -> dict:
+    task = task_or_ident if isinstance(task_or_ident, dict) else _cdp_task_by_id(int(task_or_ident))
+    if not task:
+        return _new_cdp_state([])
+    return _cdp_state_from_json((task.get("state") or {}).get("cdp"))
+
+
+def _cdp_item_status(value: Any, awaiting: bool = False) -> tuple[str, str, bool]:
+    v = str(value if value is not None else "queued")
+    base = v.split(":")[0]
+    if base == "queued":
+        return "queued", "", False
+    if base == "downloaded":
+        return "succeeded", "downloaded", True
+    if base == "skipped_by_user":
+        return "cancelled", "skipped_by_user", True
+    if base == "cancelled":
+        return "cancelled", "cancelled", True
+    if base in ("human_verify", "Human_verify"):
+        return ("awaiting_user" if awaiting else "running"), "human_verify", False
+    if base in ("error", "worker_died") or v.startswith("error"):
+        return "failed", v[:120], True
+    if base == "interrupted":
+        return "interrupted", "interrupted", True
+    return "running", v[:120], False
+
+
+def _cdp_sync_items(c, task_id: int, st: dict, *, awaiting: bool = False) -> None:
+    ts = tasks_service.now_iso()
+    rows = {str(r["item_key"]): dict(r) for r in c.execute(
+        "SELECT * FROM task_items WHERE task_id=?", (int(task_id),))}
+    for pid, disp in (st.get("items") or {}).items():
+        row = rows.get(str(pid))
+        if not row:
+            continue
+        status, outcome, finished = _cdp_item_status(disp, awaiting=awaiting)
+        if row["status"] == status and row["outcome"] == outcome:
+            continue
+        if finished:
+            c.execute(
+                "UPDATE task_items SET status=?, outcome=?, "
+                "finished_at=COALESCE(finished_at, ?), updated_at=? WHERE id=?",
+                (status, outcome, ts, ts, int(row["id"])))
+        else:
+            c.execute(
+                "UPDATE task_items SET status=?, outcome=?, updated_at=? WHERE id=?",
+                (status, outcome, ts, int(row["id"])))
+
+
+def _cdp_mutate(task_id: int, mutator, *, event_type: str | None = None,
+                event_message: str = "", event_level: str = "info",
+                event_data: Any = None, awaiting: bool | None = None) -> Any:
+    """Atomically load/mutate/save tasks.state_json['cdp'] and sync items."""
+    tid = int(task_id)
+
+    def _wrap(state):
+        raw = state.get("cdp") if isinstance(state.get("cdp"), dict) else {}
+        st = _cdp_state_from_json(raw)
+        out = mutator(st)
+        state["cdp"] = _cdp_state_to_json(st)
+        return out
+
+    def _in_tx(c, row, state, res):
+        cdp_raw = state.get("cdp") if isinstance(state.get("cdp"), dict) else {}
+        st = _cdp_state_from_json(cdp_raw)
+        is_await = bool(awaiting) if awaiting is not None else (
+            row.get("status") == "awaiting_user")
+        _cdp_sync_items(c, tid, st, awaiting=is_await)
+
+    _, out = tasks_service.mutate_state(
+        db, tid, _wrap, event_type=event_type, event_message=event_message,
+        event_level=event_level, event_data=event_data, in_tx=_in_tx)
+    return out
+
+
+def _cdp_derive_status(items: list[dict]) -> str:
+    """Terminal task status for a CDP batch (skipped-by-user is not a failure)."""
+    if not items:
+        return "succeeded"
+    total = len(items)
+    succ = sum(1 for i in items if i.get("status") == "succeeded")
+    failed = sum(1 for i in items if i.get("status") == "failed")
+    skipped = sum(1 for i in items
+                  if i.get("status") == "cancelled"
+                  and i.get("outcome") == "skipped_by_user")
+    inter = sum(1 for i in items if i.get("status") == "interrupted")
+    cancelled = sum(1 for i in items if i.get("status") == "cancelled"
+                    and i.get("outcome") != "skipped_by_user")
+    if succ == total:
+        return "succeeded"
+    if succ > 0:
+        return "partial"
+    if failed > 0:
+        return "failed"
+    if inter > 0:
+        return "interrupted"
+    if skipped > 0:
+        return "partial"
+    if cancelled == total:
+        return "cancelled"
+    return "failed"
+
+
+def _cdp_get(task_id: int) -> dict:
+    try:
+        return _cdp_load(int(task_id))
+    except Exception:
+        return _new_cdp_state([])
+
+
+def _cdp_set_awaiting(task_id: int, waiting: bool,
+                      awaiting_until: str | None = None) -> None:
+    tid = int(task_id)
+    ts = tasks_service.now_iso()
+    old = _cdp_task_by_id(tid)
+    old_status = old["status"] if old else ""
+
+    def _in_tx(c, row, state, res):
+        if waiting:
+            c.execute(
+                "UPDATE tasks SET status='awaiting_user', "
+                "awaiting_since=COALESCE(awaiting_since, ?), awaiting_until=?, "
+                "updated_at=? WHERE id=? AND status IN "
+                "('queued','running','awaiting_user')",
+                (ts, awaiting_until, ts, tid))
+        else:
+            c.execute(
+                "UPDATE tasks SET status='running', awaiting_since=NULL, "
+                "awaiting_until=NULL, updated_at=? WHERE id=? AND "
+                "status='awaiting_user'", (ts, tid))
+        cdp_raw = state.get("cdp") if isinstance(state.get("cdp"), dict) else {}
+        _cdp_sync_items(c, tid, _cdp_state_from_json(cdp_raw),
+                        awaiting=bool(waiting))
+
+    event_type = None
+    event_message = ""
+    if waiting and old_status != "awaiting_user":
+        event_type = "awaiting_user"
+        event_message = "cdp batch waiting for a human decision"
+    elif not waiting and old_status == "awaiting_user":
+        event_type = "awaiting_user_resolved"
+        event_message = "human decision resolved"
+    tasks_service.mutate_state(
+        db, tid, lambda state: None, event_type=event_type,
+        event_message=event_message,
+        event_data={"awaiting_until": awaiting_until} if event_type else None,
+        in_tx=_in_tx)
+
+
+def _cdp_progress_payload(task: dict, batch_id: int | None = None) -> dict:
+    st = _cdp_state_from_json((task.get("state") or {}).get("cdp") or {})
+    active = task["status"] in tasks_service.ACTIVE_STATUSES
+    if task["status"] == "interrupted" or task.get("inspection_required"):
+        state = "interrupted"
+    elif active:
+        state = "running"
+    elif st.get("state") == "error":
+        state = "error"
+    else:
+        state = st.get("state") or "done"
+        if state == "running":
+            state = "done"
+    pending = st.get("pending")
+    pending_domain = st.get("pending_domain")
+    bid = batch_id if batch_id is not None else (
+        task.get("legacy_job_id") or task["id"])
+    items_out = {str(k): v for k, v in (st.get("items") or {}).items()}
+    detail = st.get("detail") or ""
+    if state == "interrupted" and not detail:
+        detail = ("任务中断(worker 失联/租约过期): 浏览器现场与 pending 状态已保留,"
+                  "需要人工检查后显式重试;不会自动重跑")
+    return {
+        "batch_id": bid,
+        "task_id": task["id"],
+        "task_status": task["status"],
+        "state": state,
+        "total": int(st.get("total") or 0),
+        "done": int(st.get("done") or 0),
+        "current": st.get("current"),
+        "items": items_out,
+        "pending_domain": pending_domain,
+        "pending": pending,
+        "detail": detail,
+        "skipped": list(st.get("skipped") or []),
+        "unsupported_seen": dict(st.get("unsupported_seen") or {}),
+        "action_required": ("decision" if pending
+                            else "confirm-domain" if pending_domain else None),
+        "cancelled": bool(st.get("cancelled") or task.get("cancel_requested")),
+        "results": list(st.get("results") or [])[-20:],
+        "interrupted": task["status"] == "interrupted",
+        "inspection_required": bool(task.get("inspection_required")),
+    }
+
+
+def _cdp_finish(task_id: int, final_status: str, *, result: dict,
+                error_code: str = "", error_message: str = "",
+                inspection_required: bool | None = None,
+                cancelled: bool = False, job_status: str = "done",
+                job_detail: str = "", event_message: str = "",
+                event_level: str = "info",
+                worker_id: str | None = None) -> dict:
+    manifest = tasks_service.write_manifest(
+        db, int(task_id), cfg.root, status_override=final_status,
+        extra={"result": result})
+    fin = tasks_service.finish_task(
+        db, int(task_id), final_status, result=result,
+        worker_id=worker_id,
+        error_code=error_code, error_message=error_message,
+        inspection_required=inspection_required, cancelled=cancelled,
+        event_message=event_message, event_level=event_level,
+        sync_job_status=job_status, sync_job_detail=job_detail)
+    if fin.get("ok") and manifest.get("ok"):
+        try:
+            tasks_service.add_artifact(
+                db, int(task_id), kind="manifest", scope="manifest",
+                label="manifest.json", path=manifest["path"],
+                sha256=manifest["sha256"], size=manifest["size"])
+        except Exception:
+            pass
+    return fin
+
+
+def _start_cdp_batch(paper_ids: list[int], *, idempotency_key: str | None = None,
+                     retry_of_task_id: int | None = None,
+                     created_by: str = "api") -> dict:
+    """Start ONE CDP batch: idempotency, eligibility, single-flight, persistent
+    task + background worker.
 
     SINGLE-FLIGHT: two batches at once would spawn two Chrome instances on
-    the SAME debug port; the second downloader then attaches to the first
-    batch's browser and the workers fight over one tab — pdfs land in the
-    WRONG paper's folder (observed live 2026-09-15). Starting a new batch
-    therefore cancels any running one first and waits for it to die."""
-    import threading
+    the SAME debug port; starting a new batch cancels any running one first
+    and waits up to 30s for it to wind down."""
     import time as _t
 
-    if ui != _ui_build():
-        raise HTTPException(409, (
-            "本页面的前端是旧版(或不是本服务发出的页面),新版任务面板无法显示。"
-            "请按 Ctrl+F5 刷新页面后重试。"
-            f"(页面版本 {ui or '未知'} / 后端版本 {_ui_build()})"))
+    raw_ids = [int(p) for p in paper_ids]
+    deduped = list(dict.fromkeys(raw_ids))
+    params = {"paper_ids": deduped}
+    if idempotency_key:
+        existing = tasks_service.lookup_idempotent(
+            db, task_type="cdp_batch", idempotency_key=idempotency_key,
+            params=params)
+        if existing is not None:
+            prog = _cdp_progress_payload(existing)
+            return {"batch_id": prog["batch_id"],
+                    "eligible": [int(it["paper_id"]) for it in
+                                 tasks_service.list_items(db, int(existing["id"]))
+                                 if it.get("paper_id") is not None],
+                    "rejected": [], "progress":
+                    f"/api/cdp/batch/{prog['batch_id']}/progress",
+                    "task_id": existing["id"], "reused": True,
+                    "state": existing["status"]}
 
     # 没有一篇够格的请求不该惊动任何东西:不取消正在跑的批次、不建任务、更不拉起
-    # Chrome。以前空批次也会先 downloader.start() 再遍历空列表——窗口白弹一下、
-    # 登录资料目录被白写一遍(2026-12-07 实测)。页面的链路编排让「回退到 CDP 但
-    # 剩下的都不够格」很常见,所以必须赶在单飞逻辑之前就停下。
-    eligible, rejected = _cdp_eligible(paper_ids)
+    # Chrome。
+    eligible, rejected = _cdp_eligible(raw_ids)
     if not eligible:
         return _cdp_nothing_to_do(rejected)
 
-    for st in _cdp_batches.values():
-        if st.get("state") == "running":
-            st["cancelled"] = True
-            st["event"].set()
-    deadline = _t.time() + 30
+    manager = _task_manager()
+    active = tasks_service.list_active_tasks(db, task_type="cdp_batch")
+    for t in active:
+        try:
+            manager.request_cancel(int(t["id"]))
+        except Exception:
+            pass
+    deadline = _t.time() + _CDP_SINGLEFLIGHT_WAIT_S
     while _t.time() < deadline:
-        if not any(s.get("state") == "running"
-                   for s in _cdp_batches.values()):
+        try:
+            remaining = tasks_service.list_active_tasks(db, task_type="cdp_batch")
+        except Exception:
+            remaining = []
+        if not remaining:
             break
-        _t.sleep(0.5)
+        _t.sleep(0.05)
     else:
         raise HTTPException(
             409, "上一个 CDP 批次仍在收尾(下载中的文件不中断),请稍候几秒重试;"
                  "或点击右上角「关闭后台服务」后重新启动")
 
     # 等旧批次收尾的那几秒里它可能刚好落地了 PDF:开跑前再算一遍
-    eligible, rejected = _cdp_eligible(paper_ids)
+    eligible, rejected = _cdp_eligible(raw_ids)
     if not eligible:
         return _cdp_nothing_to_do(rejected)
 
-    batch_id = db.create_job("batch_cdp", None, "running",
-                             f"total={len(eligible)} done=0")
-    _cdp_batches[batch_id] = _new_cdp_state(eligible)
-    threading.Thread(target=_cdp_batch_run, args=(batch_id, eligible),
-                     daemon=True).start()
+    state = _new_cdp_state(eligible)
+    task, reused = tasks_service.create_task(
+        db, task_type="cdp_batch", params=params,
+        items=[{"item_key": str(pid), "paper_id": pid, "item_type": "paper",
+                "max_attempts": _MAX_ATTEMPTS} for pid in eligible],
+        idempotency_key=idempotency_key, created_by=created_by,
+        requires_inspection=True, retry_of_task_id=retry_of_task_id,
+        legacy_job={"kind": "batch_cdp", "status": "running",
+                    "detail": f"total={len(eligible)} done=0",
+                    "state": {"cdp": _cdp_state_to_json(state)}})
+    task_id = int(task["id"])
+    batch_id = task.get("legacy_job_id") or task_id
+    if reused:
+        prog = _cdp_progress_payload(task)
+        return {"batch_id": prog["batch_id"],
+                "eligible": [int(it["paper_id"]) for it in
+                             tasks_service.list_items(db, task_id)
+                             if it.get("paper_id") is not None],
+                "rejected": [], "progress":
+                f"/api/cdp/batch/{prog['batch_id']}/progress",
+                "task_id": task_id, "reused": True, "state": task["status"]}
+    manager.spawn(task_id, _cdp_batch_run,
+                  args=(task_id, batch_id, eligible, manager),
+                  name=f"cdp-{batch_id}")
     return {"batch_id": batch_id, "eligible": eligible, "rejected": rejected,
-            "progress": f"/api/cdp/batch/{batch_id}/progress"}
+            "progress": f"/api/cdp/batch/{batch_id}/progress",
+            "task_id": task_id}
 
 
 def _cdp_nothing_to_do(rejected: list[dict]) -> dict:
@@ -1961,66 +2724,12 @@ def _cdp_eligible(paper_ids: list[int]) -> tuple[list[int], list[dict]]:
     return eligible, rejected
 
 
-@app.post("/api/cdp/batch")
+@v1_router.post("/cdp/batch")
 def cdp_batch(body: CdpBatchBody) -> dict:
     """Batch PDF download via visible CDP-controlled Chrome (the human-verification
     panel lives with the batch). The rules are in _start_cdp_batch."""
-    return _start_cdp_batch(body.paper_ids, body.ui)
-
-
-def _ui_build() -> str:
-    """Stamp of the static frontend (no build step: app.js IS the frontend).
-
-    A tab keeps the JS it loaded, so after any change to web/ the open page is
-    silently old. On 2026-09-20 that turned the new confirmation panel into a
-    page that showed nothing while the batch waited: the user saw "1/87" stuck
-    and shut the service down. The progress payload therefore carries ui_stale
-    and a stale page may not be waited on."""
-    try:
-        st = (WEB_DIR / "app.js").stat()
-        return f"{int(st.st_mtime)}-{st.st_size}"
-    except OSError:
-        return "unknown"
-
-
-def _abort_stale_ui(batch_id: int, paper_id: int | None) -> None:
-    """Stop the batch instead of waiting for a panel nobody can see."""
-    st = _cdp_batches[batch_id]
-    msg = ("前端页面已过期(旧版 JS),无法弹出确认面板:本批次已中止。"
-           "请按 Ctrl+F5 刷新页面后重跑。")
-    st["state"] = "error"
-    st["detail"] = msg
-    if paper_id is not None:
-        st["items"][paper_id] = "error: 前端页面过期"
-    st["cancelled"] = True
-    st["event"].set()
-    st["panel_event"].set()
-    try:
-        db._conn.execute("UPDATE jobs SET status='error', detail=? WHERE id=?",
-                         (msg, batch_id))
-        db._conn.commit()
-    except Exception:
-        pass
-    _append_batch_log(cfg, f"batch #{batch_id} ABORTED: {msg}")
-
-
-def _new_cdp_state(paper_ids: list[int]) -> dict:
-    """The batch state dict. One factory so tests and the worker cannot
-    drift apart on which keys exist (a hand-built state missing one blew up
-    the gate the first time the panel was added)."""
-    import threading
-    return {
-        "total": len(paper_ids), "done": 0, "current": None,
-        "items": {pid: "queued" for pid in paper_ids},
-        "confirmed_domains": set(),
-        "pending_domain": None, "pending_key": None,
-        "unsupported_seen": {},
-        "event": threading.Event(), "cancelled": False, "state": "running",
-        # phase-9: the human decision panel
-        "panel_event": threading.Event(), "pending": None,
-        "skipped_paper": None, "skipped": [],
-        "results": [],
-    }
+    return _start_cdp_batch(body.paper_ids,
+                            idempotency_key=body.idempotency_key)
 
 
 # ---- phase-9: the human decision panel -------------------------------------
@@ -2093,74 +2802,96 @@ def _record_skip(paper_id: int, reason: str, note: str = "",
             pass
 
 
-def _open_panel(batch_id: int, paper_id: int | None, *, kind: str, stage: str,
+def _open_panel(task_id: int, paper_id: int | None, *, kind: str, stage: str,
                 page: dict | None = None, publisher: str = "",
                 actions: tuple[str, ...] = ("skip_paper", "cancel"),
                 attempts: int = 1, waiting: bool = False) -> None:
-    """Publish/refresh the "current paper" card the batch panel renders.
+    """Publish/refresh the "current paper" card persisted in tasks.state_json.
 
-    The panel itself lives for the WHOLE batch (user, 2026-09-20), so this
-    only ever replaces the current-paper section. That is what makes a silent
-    failure impossible: after the human clicks "我已过掉人机验证" the panel
-    keeps showing the live status with 跳过本篇 still clickable, so a paywall
-    discovered a minute later is one click away instead of an invisible dead
-    end.
-
-    `waiting=True` marks the paper as blocked on a human answer (and logs it);
+    `waiting=True` marks the task awaiting_user (human decision) and logs it;
     a routine refresh leaves the item status alone."""
-    st = _cdp_batches[batch_id]
-    page = page or {}          # callers may refresh without a page probe
-    pend = st.get("pending")
-    if pend and pend.get("paper_id") == paper_id:
-        # same paper: refresh in place, never replace (keeps the human's
-        # context - title/page/remember box - and the panel stays mounted)
-        pend.update({
-            "kind": kind, "stage": stage, "attempts": attempts,
-            "actions": list(actions), "publisher": publisher or pend["publisher"],
-            "host": _host_of(page) or pend.get("host", ""),
-            # a refresh without a page probe must not erase what the panel
-            # already knows about the page
-            "page": ({k: page.get(k) or "" for k in ("url", "title", "error")}
-                     if page else pend.get("page") or {}),
-            "known_skip": (db.paper_skip(paper_id) or {}),
-        })
+    task = _cdp_task_by_id(int(task_id))
+    if not task:
+        return
+    tid = int(task["id"])
+    legacy_bid = task.get("legacy_job_id") or tid
+    page = page or {}
+    bid = legacy_bid
+    wait_s = float(_HUMAN_WAIT_S)
+    opened_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    known_skip = db.paper_skip(paper_id) if paper_id else None
+
+    def mut(st):
+        pend = st.get("pending")
+        if pend and pend.get("paper_id") == paper_id:
+            if waiting and paper_id:
+                st["items"][paper_id] = "human_verify"
+            pend.update({
+                "kind": kind, "stage": stage, "attempts": attempts,
+                "actions": list(actions),
+                "publisher": publisher or pend.get("publisher", ""),
+                "host": _host_of(page) or pend.get("host", ""),
+                "page": ({k: page.get(k) or "" for k in ("url", "title", "error")}
+                         if page else pend.get("page") or {}),
+                "known_skip": known_skip,
+            })
+            return
+        row = db.paper_row(paper_id) if paper_id else None
         if waiting and paper_id:
             st["items"][paper_id] = "human_verify"
-        return
-    row = db.paper_row(paper_id) if paper_id else None
-    st["pending"] = {
-        "kind": kind, "paper_id": paper_id,
-        "doi": (row or {}).get("doi") or "",
-        "title": (row or {}).get("title") or "",
-        "publisher": publisher, "host": _host_of(page),
-        "stage": stage, "attempts": attempts, "actions": list(actions),
-        "page": {k: page.get(k) or "" for k in ("url", "title", "error")},
-        # a memory already on record for THIS paper: the panel shows it and
-        # offers an undo (a wrongly ticked 记住 would otherwise hide it for
-        # good)
-        "known_skip": (db.paper_skip(paper_id) or {}),
-        "opened_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "decision": None, "request": None, "remember": False,
-    }
-    if waiting and paper_id:
-        st["items"][paper_id] = "human_verify"
-        st["panel_event"].clear()
-        # a silent panel wait is indistinguishable from a hang in the log (the
-        # 2026-09-20 batch looked hung for exactly that reason)
-        _append_batch_log(
-            cfg, f"batch #{batch_id} paper {paper_id} needs a human decision "
-                 f"({kind}, stage={stage}, publisher={publisher or '-'}, "
-                 f"attempt {attempts}) - waiting up to "
-                 f"{_HUMAN_WAIT_S / 60:.0f} min")
-    st["event"].set()          # also wakes the domain-gate loop
+        st["pending"] = {
+            "kind": kind, "paper_id": paper_id,
+            "doi": (row or {}).get("doi") or "",
+            "title": (row or {}).get("title") or "",
+            "publisher": publisher, "host": _host_of(page),
+            "stage": stage, "attempts": attempts, "actions": list(actions),
+            "page": {k: page.get(k) or "" for k in ("url", "title", "error")},
+            "known_skip": known_skip,
+            "opened_at": opened_at,
+            "decision": None, "request": None, "remember": False,
+        }
+
+    _cdp_mutate(tid, mut, event_type="panel_updated" if waiting else None,
+                event_message=(f"paper {paper_id} needs a human decision "
+                               f"({kind}, stage={stage}, publisher={publisher or '-'}, "
+                               f"attempt {attempts})" if waiting else ""),
+                event_data={"paper_id": paper_id, "kind": kind,
+                            "stage": stage, "waiting": bool(waiting)}
+                if waiting else None,
+                awaiting=True if waiting else None)
+    if waiting:
+        tasks_service.set_task_awaiting(
+            db, tid, waiting=True,
+            awaiting_until=tasks_service.future_iso(wait_s),
+            event_message=(f"batch #{bid} paper {paper_id} needs a human decision "
+                           f"({kind}, stage={stage}, publisher={publisher or '-'}, "
+                           f"attempt {attempts}) - waiting up to {wait_s / 60:.0f} min"))
+        _cdp_set_awaiting(tid, True, tasks_service.future_iso(wait_s))
+        try:
+            _append_batch_log(
+                cfg, f"batch #{bid} paper {paper_id} needs a human decision "
+                     f"({kind}, stage={stage}, publisher={publisher or '-'}, "
+                     f"attempt {attempts}) - waiting up to {wait_s / 60:.0f} min")
+        except Exception:
+            pass
+    _task_manager().wake(tid)
 
 
 def _close_panel(batch_id: int) -> dict:
     """Drop the panel - only when its paper reached a final state."""
-    st = _cdp_batches[batch_id]
-    pend = st.get("pending") or {}
-    st["pending"] = None
-    return pend
+    task = _cdp_task_by_id(int(batch_id))
+    if not task:
+        return {}
+    tid = int(task["id"])
+    out: dict = {}
+
+    def mut(st):
+        nonlocal out
+        out = dict(st.get("pending") or {})
+        st["pending"] = None
+
+    _cdp_mutate(tid, mut)
+    return out
 
 
 class _SkipRequested(HumanActionRequested):
@@ -2176,116 +2907,153 @@ class _RetryRequested(HumanActionRequested):
     THIS paper attempted again - the panel's 重试本篇."""
 
 
-def _consume_request(batch_id: int, paper_id: int | None) -> str | None:
-    """Read AND clear the human's request for this paper.
+class _TaskLost(Exception):
+    """The worker's task was force-finished / recovered; stop without writes."""
 
-    A request is a one-shot: once the worker acts on it, the button must not
-    fire again on the next stage checkpoint."""
-    pend = _cdp_batches[batch_id].get("pending") or {}
-    if paper_id is not None and pend.get("paper_id") != paper_id:
+
+def _consume_request(batch_id: int, paper_id: int | None) -> str | None:
+    """Read AND clear the human's one-shot request for this paper."""
+    task = _cdp_task_by_id(int(batch_id))
+    if not task:
         return None
-    req = pend.get("request")
-    if req:
-        pend["request"] = None
-    return req
+    tid = int(task["id"])
+    req: list[str | None] = [None]
+
+    def mut(st):
+        pend = st.get("pending") or {}
+        if paper_id is not None and pend.get("paper_id") != paper_id:
+            return
+        r = pend.get("request")
+        if r:
+            pend["request"] = None
+            req[0] = r
+
+    _cdp_mutate(tid, mut)
+    return req[0]
 
 
 def _await_decision(batch_id: int, timeout_s: float | None = None) -> tuple[str, dict]:
     """Block until the human decides; ('timeout', pend) when nobody answers.
 
-    `timeout_s=None` reads the module constant at CALL time so a test (or a
-    future setting) can shorten the wait without redefining the function.
-    The consumed decision is cleared, so the same panel can be waited on
-    again later for the same paper (gate first, then an access wall)."""
+    `timeout_s=None` reads the module constant at CALL time.  The decision is
+    persisted in the task state so a restarted service can still show the
+    pending card; a live worker wakes via the TaskManager event (2s poll
+    fallback keeps direct DB writers working too)."""
     import time as _t
     if timeout_s is None:
         timeout_s = _HUMAN_WAIT_S
-    st = _cdp_batches[batch_id]
-    deadline = _t.time() + timeout_s
+    task = _cdp_task_by_id(int(batch_id))
+    if not task:
+        return "cancel", {}
+    tid = int(task["id"])
+    deadline = _t.time() + float(timeout_s)
+    result: tuple[str, dict] = ("timeout", {})
     while _t.time() < deadline:
-        if st["cancelled"]:
-            return "cancel", st.get("pending") or {}
-        if st.get("ui_stale"):
-            # a poll revealed the page cannot render panels at all: stop
-            # waiting instead of burning the whole window (2026-09-20)
-            return "stale_ui", st.get("pending") or {}
+        task = tasks_service.get_task(db, tid)
+        st = _cdp_state_from_json((task.get("state") or {}).get("cdp") or {})
         pend = st.get("pending") or {}
+        if task["status"] in tasks_service.TERMINAL_STATUSES:
+            return "cancel", pend
+        if task.get("cancel_requested") or st.get("cancelled"):
+            return "cancel", pend
         if pend.get("decision"):
             action = pend["decision"]
-            pend["decision"] = None
-            pend["request"] = None
-            return action, pend
-        st["panel_event"].wait(timeout=2)
-    return "timeout", st.get("pending") or {}
+            captured = dict(pend)
+
+            def mut(s2):
+                p2 = s2.get("pending") or {}
+                p2["decision"] = None
+                p2["request"] = None
+
+            _cdp_mutate(tid, mut, awaiting=False)
+            try:
+                if task["status"] == "awaiting_user":
+                    _cdp_set_awaiting(tid, False)
+            except Exception:
+                pass
+            _task_manager().wake(tid)
+            return action, captured
+        remain = deadline - _t.time()
+        if remain <= 0:
+            break
+        try:
+            _task_manager().wait_event(tid, timeout=min(2.0, remain))
+        except Exception:
+            _t.sleep(min(0.05, remain))
+    task = tasks_service.get_task(db, tid)
+    if task["status"] == "awaiting_user" and not task.get("cancel_requested"):
+        try:
+            _cdp_set_awaiting(tid, False)
+        except Exception:
+            pass
+        task = tasks_service.get_task(db, tid)
+    st = _cdp_state_from_json((task.get("state") or {}).get("cdp") or {})
+    return result[0], (st.get("pending") or {})
 
 
 def _cdp_gate(batch_id: int, downloader=None):
     """Publisher gate: blocks on the FIRST paper of each PUBLISHER until the
     human confirms, keyed by the REGISTERED STRATEGY NAME - never by raw
-    hostname. One supplier's article host, pdf-asset host and watermark host
-    are the same supplier: the user confirms it once per batch (2026-09-16
-    request), not once per hostname. Memory lives in the batch state, so a
-    NEW batch (or a service restart) asks again - unless the human recorded a
-    verdict; papers the human already marked are filtered out before the
-    batch even starts.
-
-    Polls confirmed/rejected sets (the source of truth) instead of trusting
-    a one-shot Event: a confirm arriving while the worker was between
-    papers used to be swallowed by the next event.clear().
-
-    phase-9: the confirmation happens through the SAME panel the rest of the
-    batch uses (status + page signals + buttons), and "跳过本篇" here skips
-    THIS PAPER ONLY - the publisher stays unconfirmed so the next paper asks
-    again. Widening to the whole supplier means ticking the remember box."""
+    hostname.  State (confirmed publishers, pending card, decisions) is
+    persisted in the CDP task."""
     def gate(host: str) -> bool:
-        st = _cdp_batches[batch_id]
+        task = _cdp_task_by_id(int(batch_id))
+        if not task:
+            return False
+        tid = int(task["id"])
+        st = _cdp_load(task)
         key = _publisher_of(host)
-        if key in st["confirmed_domains"]:
+        if key in (st.get("confirmed_domains") or set()):
             return True
         pid = st.get("current")
-        st["pending_domain"] = host
-        st["pending_key"] = key
-        _open_panel(batch_id, pid, kind="domain_gate",
-                    stage=st["items"].get(pid) or "打开出版商页面…",
+        stage = (st.get("items") or {}).get(pid) or "打开出版商页面…"
+        # mark the item + pending_domain in one transaction BEFORE publishing
+        # the panel, so a poll can never see pending_domain with the item still 'opening'
+        def mut_pre(s2):
+            if pid is not None:
+                s2["items"][pid] = "human_verify"
+            s2["pending_domain"] = host
+            s2["pending_key"] = key
+        _cdp_mutate(tid, mut_pre, awaiting=True)
+        _open_panel(tid, pid, kind="domain_gate", stage=stage,
                     page=_describe(downloader), publisher=key,
                     actions=("continue", "skip_paper", "cancel"),
                     waiting=True)
-        decision, pend = _await_decision(batch_id)
-        if decision == "stale_ui":
-            # the page that is asking cannot render this panel: waiting would
-            # look exactly like a hang (2026-09-20)
-            _abort_stale_ui(batch_id, pid)
-            return False
-        # the panel is NOT closed on "continue": it stays mounted for this
-        # paper so the download that follows is watched with 跳过本篇 at hand
-        st["pending_domain"] = None
-        st["pending_key"] = None
-        st["pending_paper"] = None
-        if st["cancelled"]:
+        decision, pend = _await_decision(tid)
+
+        def mut_after(s2):
+            s2["pending_domain"] = None
+            s2["pending_key"] = None
+            s2.pop("pending_paper", None)
+        _cdp_mutate(tid, mut_after)
+        task = tasks_service.get_task(db, tid)
+        st2 = _cdp_load(task)
+        if st2.get("cancelled") or task.get("cancel_requested"):
             return False
         if decision == "continue":
-            st["confirmed_domains"].add(key)
-            # panel stays; only the buttons change - from here on the useful
-            # action is "跳过本篇" (plus the same remember box)
-            _open_panel(batch_id, pid, kind="running",
-                        stage=st["items"].get(pid) or "下载中…",
+            def mut_conf(s2):
+                s2.setdefault("confirmed_domains", set()).add(key)
+            _cdp_mutate(tid, mut_conf)
+            _open_panel(tid, pid, kind="running",
+                        stage=(st2.get("items") or {}).get(pid) or "下载中…",
                         publisher=key,
                         actions=("retry", "skip_paper", "cancel"))
             return True
-        # per-paper skip (or nobody answered): this paper is dropped, the
-        # publisher is NOT - the next one from it asks again
         note = pend.get("reason") or ""
+        wait_s = float(_HUMAN_WAIT_S)
         reason = (f"人工跳过(进入 {host} 时未确认)" if decision != "timeout"
-                  else f"人工未响应({_HUMAN_WAIT_S / 60:.0f} 分钟), 自动跳过本次")
+                  else f"人工未响应({wait_s / 60:.0f} 分钟), 自动跳过本次")
         _record_skip(pid, reason, note,
                      remember=bool(pend.get("remember")),
                      kind=pend.get("skip_kind"))
-        st["skipped_paper"] = pid
+        def mut_skip(s2):
+            s2["skipped_paper"] = pid
+        _cdp_mutate(tid, mut_skip)
         return False
     return gate
 
 
-@app.get("/api/paper-skips")
+@v1_router.get("/paper-skips")
 def paper_skips() -> dict:
     """Papers the human marked as not obtainable ("记住这篇文献").
 
@@ -2294,7 +3062,7 @@ def paper_skips() -> dict:
     return {"skips": db.paper_skips(), "kinds_allowed": db.SKIP_KINDS}
 
 
-@app.delete("/api/paper-skips/{paper_id}")
+@v1_router.delete("/paper-skips/{paper_id}")
 def paper_skip_delete(paper_id: int) -> dict:
     """Undo: that paper becomes eligible for downloads again."""
     cleared = db.clear_paper_skip(paper_id)
@@ -2311,93 +3079,116 @@ class DecideBody(BaseModel):
     reason: str | None = None
 
 
-@app.post("/api/cdp/batch/{batch_id}/decide")
+@v1_router.post("/cdp/batch/{batch_id}/decide")
 def cdp_decide(batch_id: int, body: DecideBody) -> dict:
-    """The human's answer to the panel.
-
-    action: continue (出版商门:环境没问题,继续本篇)
-            | retry (我在窗口里处理好了,重试本篇)
-            | skip_paper (只跳过本篇) | cancel (结束整批)
-    remember: also remember THIS PAPER ("记住这篇文献"), never the publisher.
-    """
-    st = _cdp_batches.get(batch_id)
-    if not st:
+    """The human's answer to the panel (persisted in the task state)."""
+    task = _cdp_task(batch_id)
+    if not task:
         raise HTTPException(404, f"cdp batch {batch_id} not found")
+    tid = int(task["id"])
+    st = _cdp_load(task)
     pend = st.get("pending")
     if not pend and body.action != "cancel":
         raise HTTPException(409, "nothing is waiting for a decision")
     if body.action not in ("continue", "retry", "skip_paper", "cancel"):
         raise HTTPException(422, "action must be continue|retry|skip_paper|cancel")
-    if body.paper_id is not None and body.paper_id != pend.get("paper_id"):
+    if pend and body.paper_id is not None and \
+            body.paper_id != pend.get("paper_id"):
         raise HTTPException(409, f"waiting on paper {pend.get('paper_id')}, "
                                  f"not {body.paper_id}")
     if pend is None:
         # batch-level stop: no card to answer, just stop everything
-        st["cancelled"] = True
-        st["event"].set()
-        st["panel_event"].set()
+        _cdp_mutate(tid,
+                    lambda s: s.__setitem__("cancelled", True),
+                    event_type="cancel_requested",
+                    event_message="batch cancelled by the user from the task panel")
+        try:
+            _task_manager().request_cancel(tid)
+        except Exception:
+            pass
+        _task_manager().wake(tid)
         job_id = db.create_job("batch_cdp", None, "done",
                                "cancelled by the user from the task panel")
         return {"batch_id": batch_id, "action": "cancel", "job_id": job_id}
-    if body.action == "continue" and "continue" not in pend["actions"]:
+    if body.action == "continue" and "continue" not in (pend.get("actions") or []):
         raise HTTPException(422, "this panel does not offer continue")
-    pend["remember"] = bool(body.remember)
-    pend["skip_kind"] = body.kind or "other"    # the human picks it; never guessed
-    if body.reason:
-        pend["reason"] = body.reason.strip()[:200]
-    pend["decision"] = body.action
-    if body.action in ("retry", "skip_paper", "cancel"):
-        # the panel is live for the whole batch, so this must also work while
-        # the worker is inside a download (it is picked up at the next stage)
-        pend["request"] = body.action
+    remember = bool(body.remember)
+    skip_kind = body.kind or "other"
+    reason = (body.reason or "").strip()[:200]
+
+    def mut(s):
+        p = s.get("pending") or {}
+        p["remember"] = remember
+        p["skip_kind"] = skip_kind
+        if reason:
+            p["reason"] = reason
+        p["decision"] = body.action
+        if body.action in ("retry", "skip_paper", "cancel"):
+            p["request"] = body.action
+        if body.action == "cancel":
+            s["cancelled"] = True
+
+    _cdp_mutate(tid, mut, event_type="panel_decision",
+                event_message=f"human decision: {body.action}",
+                event_data={"paper_id": pend.get("paper_id"),
+                            "action": body.action, "remember": remember})
     if body.action == "cancel":
-        st["cancelled"] = True
-        st["event"].set()
-    st["panel_event"].set()
+        try:
+            _task_manager().request_cancel(tid)
+        except Exception:
+            pass
+    _task_manager().wake(tid)
     return {"batch_id": batch_id, "paper_id": pend.get("paper_id"),
-            "action": body.action, "remember": pend["remember"],
-            "kind": pend.get("skip_kind")}
+            "action": body.action, "remember": remember, "kind": skip_kind}
 
 
-@app.post("/api/cdp/batch/{batch_id}/confirm-domain")
+@v1_router.post("/cdp/batch/{batch_id}/confirm-domain")
 def cdp_confirm_domain(batch_id: int, body: dict[str, Any]) -> dict:
-    """Human confirms one publisher: {domain, ok: true|false}.
-    ok=true -> continue with this publisher; ok=false -> skip this download.
-    The publisher KEY (strategy name) is what gets remembered for the rest
-    of the batch, so sibling hosts of the same supplier never re-prompt."""
-    st = _cdp_batches.get(batch_id)
-    if not st:
+    """Human confirms one publisher: {domain, ok: true|false}."""
+    task = _cdp_task(batch_id)
+    if not task:
         raise HTTPException(404, f"cdp batch {batch_id} not found")
+    tid = int(task["id"])
+    st = _cdp_load(task)
     domain = (body.get("domain") or "").strip()
     ok = bool(body.get("ok", True))
     if not domain:
         raise HTTPException(422, "domain required")
     key = st.get("pending_key") or domain
-    if ok:
-        st["confirmed_domains"].add(key)
-    st["event"].set()
-    # phase-9 bridge: the panel is the one wait mechanism, so a caller using
-    # this older endpoint still answers it (ok=true -> continue, ok=false ->
-    # skip THIS PAPER ONLY, which is what the panel's skip button means)
-    pend = st.get("pending")
-    if pend and not pend.get("decision"):
-        pend["decision"] = "continue" if ok else "skip_paper"
-        pend["skip_kind"] = pend.get("skip_kind") or "other"
-        st["panel_event"].set()
+
+    def mut(s):
+        if ok:
+            s.setdefault("confirmed_domains", set()).add(key)
+        # phase-9 bridge: the older endpoint answers the same panel wait
+        p = s.get("pending")
+        if p and not p.get("decision"):
+            p["decision"] = "continue" if ok else "skip_paper"
+            p["skip_kind"] = p.get("skip_kind") or "other"
+
+    _cdp_mutate(tid, mut, event_type="domain_confirmed" if ok else "domain_rejected",
+                event_message=f"publisher {key}: {'confirmed' if ok else 'rejected'}",
+                event_data={"domain": domain, "publisher": key, "ok": ok})
+    _task_manager().wake(tid)
     return {"batch_id": batch_id, "domain": domain, "publisher": key, "ok": ok}
 
 
-@app.post("/api/cdp/batch/{batch_id}/cancel")
+@v1_router.post("/cdp/batch/{batch_id}/cancel")
 def cdp_cancel_batch(batch_id: int) -> dict:
-    st = _cdp_batches.get(batch_id)
-    if not st:
+    task = _cdp_task(batch_id)
+    if not task:
         raise HTTPException(404, f"cdp batch {batch_id} not found")
-    st["cancelled"] = True
-    st["event"].set()
+    tid = int(task["id"])
+    _cdp_mutate(tid, lambda s: s.__setitem__("cancelled", True),
+                event_type="cancel_requested",
+                event_message=f"batch cancelled via API (state={task['status']})")
+    try:
+        _task_manager().request_cancel(tid)
+    except Exception:
+        pass
+    _task_manager().wake(tid)
     return {"batch_id": batch_id, "cancelled": True}
 
 
-@app.get("/proxy.pac")
 def proxy_pac() -> Response:
     """给 CDP Chrome 的 PAC:proxy_domains 里的出版商走代理,其余一律直连。
 
@@ -2409,58 +3200,53 @@ def proxy_pac() -> Response:
                     media_type="application/x-ns-proxy-autoconfig")
 
 
-@app.get("/api/version")
-def api_version() -> dict:
-    """The frontend asks for this on load and echoes it back on every poll, so
-    the worker can tell whether the page in front of the user can render the
-    panel at all (see _ui_build)."""
-    return {"ui_build": _ui_build()}
-
-
-@app.get("/api/cdp/batch/{batch_id}/progress")
-def cdp_batch_progress(batch_id: int, ui: str | None = None) -> dict:
-    st = _cdp_batches.get(batch_id)
-    if not st:
+@v1_router.get("/cdp/batch/{batch_id}/progress")
+def cdp_batch_progress(batch_id: int) -> dict:
+    task = _cdp_task(batch_id)
+    if not task:
         raise HTTPException(404, f"cdp batch {batch_id} not found")
-    # a poll that identifies its frontend lets the worker know whether a panel
-    # would actually be visible to the human on the other side
-    if ui:
-        st["ui_stale"] = (ui != _ui_build())
-    pending = st["pending_domain"]
-    return {
-        "batch_id": batch_id, "state": st["state"], "total": st["total"],
-        "done": st["done"], "current": st["current"],
-        "items": st["items"],
-        "pending_domain": pending,
-        # phase-9 panel: richer than pending_domain - carries the paper's
-        # status, what the browser shows, and which actions are allowed
-        "pending": st.get("pending"),
-        "detail": st.get("detail") or "",
-        "ui_stale": bool(st.get("ui_stale")),
-        "ui_build": _ui_build(),
-        "skipped": st.get("skipped") or [],
-
-        "unsupported_seen": st.get("unsupported_seen") or {},
-        "action_required": ("decision" if st.get("pending")
-                            else "confirm-domain" if pending else None),
-        "cancelled": st["cancelled"],
-        "results": st["results"][-20:],
-    }
+    return _cdp_progress_payload(task, batch_id)
 
 
-def _cdp_batch_run(batch_id: int, paper_ids: list[int]) -> None:
-    """Worker: one shared visible Chrome, per-paper CDP download, gated."""
+def _cdp_batch_run(task_id: int, batch_id: int, paper_ids: list[int],
+                  manager) -> None:
+    """Worker: one shared visible Chrome, per-paper CDP download, gated.
+
+    All progress/panel state is persisted in the task; cancellation, lease
+    loss and recovery checkpoints are observed between papers and during
+    stage reports.  On fatal interruption the browser is left running and
+    the task becomes ``interrupted`` + ``inspection_required`` (never
+    auto re-run; the user inspects and explicitly retries).
+    """
     from . import managed_v2 as mv2
     from .connectors import cdp as cdp_mod
-    st = _cdp_batches[batch_id]
+    tid = int(task_id)
+    started = tasks_service.start_task(db, tid, manager.boot_id)
+    if not started.get("started"):
+        return
+    temp_root = tasks_service.task_temp_root(cfg.root, tid)
     downloader = None
     proxy_handle = None
     gate = None
+    leave_open = False
+    aborted = False
+    finished_early = False
+    fatal: Exception | None = None
+
+    def _st() -> dict:
+        try:
+            return _cdp_load(tasks_service.get_task(db, tid))
+        except Exception:
+            return _new_cdp_state([])
+
+    def _mut(fn, *, event_type=None, event_message="", event_level="info",
+             event_data=None):
+        return _cdp_mutate(tid, fn, event_type=event_type,
+                           event_message=event_message,
+                           event_level=event_level, event_data=event_data)
+
     try:
         try:
-            # 代理按需启停:必须在起 Chrome 之前确保代理可连(实测 2026-09-17:
-            # IOP 直连停在 Radware 验证页 -> unsupported_publisher)。
-            # 已经在监听的代理只复用、绝不接管。
             proxy_handle = proxy_mod.ensure_proxy(
                 cfg, report=lambda m: _append_batch_log(
                     cfg, f"batch #{batch_id} proxy: {m}"))
@@ -2476,46 +3262,94 @@ def _cdp_batch_run(batch_id: int, paper_ids: list[int]) -> None:
                 doi_url_overrides=cfg.get(
                     "connectors.cdp.doi_url_overrides") or {})
             downloader.start()
-            # the gate asks the panel, and the panel shows what the page looks
-            # like -> it needs the downloader, so it is built after start().
-            # connectors.cdp.domain_gate=false skips the first-visit prompt;
-            # real Cloudflare/Imperva/captcha pages are detected in
-            # download_via_doi and pause there instead (2026-11-09).
-            gate = (_cdp_gate(batch_id, downloader)
+            gate = (_cdp_gate(tid, downloader)
                     if cfg.get("connectors.cdp.domain_gate", True) else None)
         except Exception as e:
-            st["state"] = "error"
-            st["items"] = {pid: "error: chrome failed to start" for pid in paper_ids}
-            db._conn.execute(
-                "UPDATE jobs SET status='error', detail=? WHERE id=?",
-                (f"chrome start failed: {str(e)[:150]}", batch_id))
-            db._conn.commit()
+            err_msg = f"chrome start failed: {str(e)[:150]}"
+            def mut0(s, _err=err_msg):
+                s["state"] = "error"
+                s["detail"] = _err
+                s["items"] = {int(pid): "error: chrome failed to start"
+                              for pid in paper_ids}
+            _mut(mut0, event_type="chrome_start_failed",
+                 event_message=err_msg, event_level="error")
+            _cdp_finish(
+                tid, "failed",
+                result={"error": err_msg,
+                        "items": {str(p): "error: chrome failed to start"
+                                  for p in paper_ids}},
+                error_code="CHROME_START_FAILED", error_message=err_msg,
+                job_status="error", job_detail=err_msg,
+                event_message=err_msg, event_level="error",
+                worker_id=manager.boot_id)
+            finished_early = True
             return
+
         for pid in paper_ids:
-            if st["cancelled"]:
-                st["items"][pid] = "cancelled"
-                continue
-            st["current"] = pid
-            st["items"][pid] = "opening"
+            cp = manager.checkpoint(tid)
+            if cp.get("stop"):
+                if cp.get("reason") in ("terminal", "lost", "missing"):
+                    aborted = True
+                    t = cp.get("task") or {}
+                    leave_open = bool(t.get("inspection_required")
+                                      or t.get("status") == "interrupted")
+                    return
+                remaining = paper_ids[paper_ids.index(pid):]
+
+                def mut_cancel_rest(s, _rest=remaining):
+                    s["cancelled"] = True
+                    s["current"] = None
+                    for rpid in _rest:
+                        s["items"][rpid] = "cancelled"
+                _mut(mut_cancel_rest, event_type="batch_cancelled",
+                     event_message="remaining papers cancelled")
+                break
+            st_now = _st()
+            if st_now.get("cancelled") or tasks_service.get_task(db, tid).get(
+                    "cancel_requested"):
+                remaining = paper_ids[paper_ids.index(pid):]
+
+                def mut_cancel_rest2(s, _rest=remaining):
+                    s["cancelled"] = True
+                    s["current"] = None
+                    for rpid in _rest:
+                        s["items"][rpid] = "cancelled"
+                _mut(mut_cancel_rest2, event_type="batch_cancelled",
+                     event_message="remaining papers cancelled")
+                break
             row = db.paper_row(pid) or {}
             doi = (row.get("doi") or "").strip()
-            # the panel follows the batch: this paper's card replaces the
-            # previous one, buttons (跳过本篇 / 结束整批) live from the start
-            _open_panel(batch_id, pid, kind="running", stage="打开出版商页面…",
+
+            def mut_open(s, _pid=pid):
+                s["current"] = _pid
+                s["items"][_pid] = "opening"
+
+            _mut(mut_open)
+            _open_panel(tid, pid, kind="running", stage="打开出版商页面…",
                         actions=("retry", "skip_paper", "cancel"))
-            # short per-paper dir: row["folder"] can be a deep path, and the
-            # publisher-supplied filename may be ~230 chars (SAGE #452) -
-            # together they exceeded Windows' 260-char limit (FILE_FAILED,
-            # 2026-11-08 batch). Only a NEW pdf in here is accepted, so the
-            # directory name carries no meaning.
-            out = cfg.root / "data" / "downloads" / f"p{pid}"
+            out = temp_root / f"p{pid}"
+            try:
+                out.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            item_row = db._conn.execute(
+                "SELECT id, idempotency_key FROM task_items WHERE task_id=? "
+                "AND item_key=?", (tid, str(pid))).fetchone()
+            item_id = int(item_row["id"]) if item_row else None
+            item_key = (str(item_row["idempotency_key"]) if item_row
+                        else f"cdp:{tid}:{pid}")
 
             def _report(stage: str, _pid: int = pid) -> None:
-                st["items"][_pid] = stage   # live per-paper stage in the UI
-                # the panel is live during the whole attempt, so a 跳过本篇 /
-                # 重试本篇 pressed while the flow runs takes effect at the next
-                # stage boundary instead of waiting for the attempt to end
-                req = _consume_request(batch_id, _pid)
+                cp = manager.checkpoint(tid)
+                if cp.get("stop"):
+                    if cp.get("reason") in ("terminal", "lost", "missing"):
+                        raise _TaskLost(cp.get("reason") or "lost")
+                    raise _SkipRequested("cancel")
+
+                def mrep(s, _p=_pid, _stage=stage):
+                    s["items"][_p] = _stage
+                _mut(mrep)
+                req = _consume_request(tid, _pid)
                 if req in ("skip_paper", "cancel"):
                     raise _SkipRequested(req)
                 if req == "retry":
@@ -2525,8 +3359,8 @@ def _cdp_batch_run(batch_id: int, paper_ids: list[int]) -> None:
                 attempts = 0
                 while attempts <= _MAX_ATTEMPTS:
                     attempts += 1
-                    st["skipped_paper"] = None
-                    req = _consume_request(batch_id, pid)
+                    _mut(lambda s: s.__setitem__("skipped_paper", None))
+                    req = _consume_request(tid, pid)
                     if req in ("skip_paper", "cancel"):
                         raise _SkipRequested(req)
                     try:
@@ -2534,200 +3368,357 @@ def _cdp_batch_run(batch_id: int, paper_ids: list[int]) -> None:
                             doi, out, domain_gate=gate, progress=_report,
                             expect_title=row["title"] or "")
                     except _RetryRequested:
-                        # the human dealt with the wall in the browser: run
-                        # this paper's flow again (capped by _MAX_ATTEMPTS)
-                        _report("重试中…")
+                        def mretry(s, _p=pid):
+                            s["items"][_p] = "重试中…"
+                        _mut(mretry)
                         continue
+                    except _TaskLost:
+                        raise
                     except _SkipRequested as skip:
-                        # the human hit 跳过本篇/结束整批 while this paper ran
-                        pend = st.get("pending") or {}
-                        st["items"][pid] = "skipped_by_user"
-                        st["skipped"].append(pid)
+                        pend = _st().get("pending") or {}
                         if skip.action == "cancel":
-                            st["cancelled"] = True
+                            def mskip_cancel(s, _p=pid):
+                                s["items"][_p] = "skipped_by_user"
+                                s.setdefault("skipped", []).append(_p)
+                                s["cancelled"] = True
+                                s.setdefault("results", []).append(
+                                    {"paper_id": _p,
+                                     "status": "skipped_by_user",
+                                     "reason": "人工结束整批"})
+                            _mut(mskip_cancel, event_type="item_cancelled",
+                                 event_message=f"paper {pid}: batch cancelled",
+                                 event_level="warn")
                         else:
                             _record_skip(pid, "人工跳过(下载过程中,当前篇)",
                                          pend.get("reason") or "",
                                          remember=bool(pend.get("remember")),
                                          kind=pend.get("skip_kind"))
-                        st["results"].append(
-                            {"paper_id": pid, "status": "skipped_by_user",
-                             "reason": "人工跳过(下载过程中)" if skip.action
-                                       == "skip_paper" else "人工结束整批"})
+                            def mskip(s, _p=pid):
+                                s["items"][_p] = "skipped_by_user"
+                                s.setdefault("skipped", []).append(_p)
+                                s.setdefault("results", []).append(
+                                    {"paper_id": _p,
+                                     "status": "skipped_by_user",
+                                     "reason": "人工跳过(下载过程中)"})
+                            _mut(mskip, event_type="item_skipped",
+                                 event_message=f"paper {pid}: skipped by user",
+                                 event_level="warn")
                         break
                     status = result.get("status", "error")
                     if status == "downloaded":
-                        # 入库是最后一公里,这里直接改状态、不消费面板请求:
-                        # 原先调用 _report("landing") 会在用户恰在文件落盘后
-                        # 点「重试本篇/跳过本篇」时抛 _RetryRequested/
-                        # _SkipRequested,冒泡成整篇 error,已下好的 PDF 留在
-                        # data/downloads/ 里没入库(2026-10-19 #952 paper 355)。
-                        st["items"][pid] = "landing"
-                        final = mv2.land_pdf(cfg, db, pid, Path(result["pdf_path"]))
-                        db.upsert_file(pid, "pdf", final, final.name,
-                                       imp.sha256_of(final),
-                                       final.stat().st_size, "")
-                        db.set_status(pid, pdf_status="available")
-                        st["items"][pid] = "downloaded"
-                        st["results"].append(
-                            {"paper_id": pid, "status": "downloaded",
-                             "pdf_path": str(final)})
+                        # landing is the last mile: direct state update, never
+                        # consume a panel request here (#952 paper 355)
+                        _mut(lambda s, _p=pid: s["items"].__setitem__(_p, "landing"))
+                        cp = manager.checkpoint(tid)
+                        if cp.get("stop"):
+                            if cp.get("reason") in ("terminal", "lost", "missing"):
+                                raise _TaskLost(cp.get("reason") or "lost")
+                            _mut(lambda s, _p=pid: s["items"].__setitem__(
+                                _p, "cancelled"))
+                            break
+                        pdf_src = Path(result["pdf_path"])
+                        try:
+                            inside_tmp = pdf_src.resolve().is_relative_to(
+                                temp_root.resolve())
+                        except OSError:
+                            inside_tmp = False
+                        if inside_tmp:
+                            try:
+                                tasks_service.add_artifact(
+                                    db, tid, item_id=item_id, kind="pdf",
+                                    scope="task_temp", label="source.pdf",
+                                    path=pdf_src, paper_id=pid)
+                            except Exception:
+                                pass
+                        if db.is_v2:
+                            from .asset_store import AssetStore
+                            rr = AssetStore(cfg, db).redownload(
+                                paper_id=pid, source_path=pdf_src,
+                                source_ref=f"cdp-batch:{batch_id}:{doi}",
+                                idempotency_key=f"cdp:{item_key}",
+                                caller_id="cdp-batch")
+                            final = Path(str(rr.get("origin_path") or rr["path"]))
+                            asset_id = rr.get("asset_id")
+                            link_id = rr.get("link_id")
+                        else:
+                            final = mv2.land_pdf(cfg, db, pid, pdf_src)
+                            db.upsert_file(pid, "pdf", final, final.name,
+                                           imp.sha256_of(final),
+                                           final.stat().st_size, "")
+                            db.set_status(pid, pdf_status="available")
+                            asset_id = link_id = None
+                        try:
+                            tasks_service.add_artifact(
+                                db, tid, item_id=item_id, kind="pdf",
+                                scope="final_asset", label=final.name,
+                                path=final, asset_id=asset_id, link_id=link_id,
+                                paper_id=pid)
+                        except Exception:
+                            pass
+
+                        def mdown(s, _p=pid, _final=final):
+                            s["items"][_p] = "downloaded"
+                            s.setdefault("results", []).append(
+                                {"paper_id": _p, "status": "downloaded",
+                                 "pdf_path": str(_final)})
+                        _mut(mdown, event_type="item_succeeded",
+                             event_message=f"paper {pid}: downloaded",
+                             event_data={"paper_id": pid, "asset_id": asset_id})
+                        try:
+                            tasks_service.update_item(
+                                db, tid, item_key=str(pid),
+                                result={"pdf_path": str(final),
+                                        "asset_id": asset_id,
+                                        "link_id": link_id},
+                                source="cdp", via="cdp")
+                        except Exception:
+                            pass
                         break
-                    if status == "cancelled" and st.get("skipped_paper") == pid:
-                        # the gate dropped THIS paper: either the human chose
-                        # "跳过本篇" (or an already-recorded paper skip)
-                        # (both already wrote the job row + group membership).
-                        # It must read as skipped_by_user, never as the
-                        # batch-wide "cancelled" - the batch keeps going.
-                        st["items"][pid] = "skipped_by_user"
-                        st["skipped"].append(pid)
-                        st["results"].append(
-                            {"paper_id": pid, "status": "skipped_by_user",
-                             "reason": "跳过本篇(出版商门/已记录判定)"})
+                    if status == "cancelled" and _st().get("skipped_paper") == pid:
+                        def mskipgate(s, _p=pid):
+                            s["items"][_p] = "skipped_by_user"
+                            s.setdefault("skipped", []).append(_p)
+                            s.setdefault("results", []).append(
+                                {"paper_id": _p,
+                                 "status": "skipped_by_user",
+                                 "reason": "跳过本篇(出版商门/已记录判定)"})
+                        _mut(mskipgate, event_type="item_skipped",
+                             event_message=f"paper {pid}: skipped (gate)",
+                             event_level="warn")
                         break
                     if status == "cancelled":
-                        st["items"][pid] = "cancelled"
+                        _mut(lambda s, _p=pid: s["items"].__setitem__(_p, "cancelled"),
+                             event_type="item_cancelled",
+                             event_message=f"paper {pid}: cancelled",
+                             event_level="warn")
                         break
-                    # a skip that arrived while this paper was finishing
-                    # (the human clicked just as it failed) still counts -
-                    # dropping it would look like the button did nothing
-                    late = _consume_request(batch_id, pid)
+                    late = _consume_request(tid, pid)
                     if late == "skip_paper":
-                        pend = st.get("pending") or {}
+                        pend = _st().get("pending") or {}
                         _record_skip(pid, f"人工跳过({status},点击时本篇刚结束)",
                                      pend.get("reason") or "",
                                      remember=bool(pend.get("remember")),
                                      kind=pend.get("skip_kind"))
-                        st["items"][pid] = "skipped_by_user"
-                        st["skipped"].append(pid)
-                        st["results"].append(
-                            {"paper_id": pid, "status": "skipped_by_user",
-                             "reason": f"人工跳过({status})"})
+                        def mlateskip(s, _p=pid, _status=status):
+                            s["items"][_p] = "skipped_by_user"
+                            s.setdefault("skipped", []).append(_p)
+                            s.setdefault("results", []).append(
+                                {"paper_id": _p,
+                                 "status": "skipped_by_user",
+                                 "reason": f"人工跳过({_status})"})
+                        _mut(mlateskip, event_type="item_skipped",
+                             event_message=f"paper {pid}: skipped late",
+                             event_level="warn")
                         break
-                    # silent failure (no pdf / verification not cleared /
-                    # error): record it and move on. The panel shows the
-                    # status live and 跳过本篇 is always clickable, so the
-                    # human decides whether it is worth another look - no
-                    # automatic paywall guessing, no waiting (user,
-                    # 2026-09-20)
-                    st["items"][pid] = status
-                    st["results"].append(
-                        {"paper_id": pid, "status": status,
-                         "reason": (result.get("reason") or "")[:150]})
-                    # collect unsupported publishers for the batch report:
-                    # which suppliers are missing, with doi + sample title,
-                    # so the user can later have an AI build strategies
-                    if status == "unsupported_publisher":
-                        seen = st.setdefault("unsupported_seen", {})
-                        host = result.get("publisher_host") or "unknown"
-                        seen.setdefault(host, {
-                            "paper_id": pid, "doi": doi,
-                            "title": (row.get("title") or "")[:90]})
-                    # soft failures (error/no_pdf_link/unsupported/...) never
-                    # hit the except branch - log them too, or they vanish
-                    # with the service (the #258 lesson)
+
+                    def mfail(s, _p=pid, _status=status, _result=result,
+                              _doi=doi, _row=row):
+                        s["items"][_p] = _status
+                        s.setdefault("results", []).append(
+                            {"paper_id": _p, "status": _status,
+                             "reason": (_result.get("reason") or "")[:150]})
+                        if _status == "unsupported_publisher":
+                            seen = s.setdefault("unsupported_seen", {})
+                            host = _result.get("publisher_host") or "unknown"
+                            seen.setdefault(host, {
+                                "paper_id": _p, "doi": _doi,
+                                "title": (_row.get("title") or "")[:90]})
+                    _mut(mfail, event_type="item_finished",
+                         event_message=f"paper {pid}: {status}",
+                         event_data={"paper_id": pid, "status": status,
+                                     "via": result.get("via", "-"),
+                                     "reason": str(result.get("reason", ""))[:400]})
                     _append_batch_log(
                         cfg, f"batch #{batch_id} paper {pid} ({doi}) "
                              f"status={status} via={result.get('via', '-')} "
                              f"reason={result.get('reason', '')[:400]}")
                     break
+            except _TaskLost:
+                aborted = True
+                try:
+                    t = tasks_service.get_task(db, tid)
+                    leave_open = bool(t.get("inspection_required")
+                                      or t["status"] == "interrupted")
+                except Exception:
+                    leave_open = True
+                return
             except Exception as e:
                 import traceback
                 tb = traceback.format_exc(limit=8)
-                # swallow-nothing: a batch failure must stay diagnosable.
-                # jobs.detail gets OVERWRITTEN by the next paper's progress
-                # update, so the full traceback goes to an APPEND-ONLY log
-                # file that survives service restarts.
                 print(f"[cdp-batch #{batch_id}] paper {pid} FAILED:\n{tb}",
-                      flush=True)
+                      file=sys.stderr, flush=True)
                 _append_batch_log(
                     cfg, f"batch #{batch_id} paper {pid} ({doi}) "
                          f"FAILED:\n{tb}\n{'-'*70}")
-                st["items"][pid] = f"error: {str(e)[:100]}"
-                st["results"].append({"paper_id": pid, "status": "error",
-                                      "reason": str(e)[:150],
-                                      "traceback": tb[-700:]})
-            done = sum(1 for v in st["items"].values()
-                       if v not in ("queued", "opening", "human_verify")
-                       and not v.startswith(("解析", "下载", "等待", "移入",
-                                             "跳转", "打开", "出版商", "landing",
-                                             "resolving", "viewing")))
-            st["done"] = done
-            # a transient "database is locked" here must NEVER kill the
-            # whole worker (that froze every remaining paper at queued -
-            # live 2026-09-15 #253). The detail line is cosmetic.
+
+                def merr(s, _p=pid, _e=e, _tb=tb):
+                    s["items"][_p] = f"error: {str(_e)[:100]}"
+                    s.setdefault("results", []).append(
+                        {"paper_id": _p, "status": "error",
+                         "reason": str(_e)[:150], "traceback": _tb[-700:]})
+                _mut(merr, event_type="item_failed",
+                     event_message=f"paper {pid}: error {str(e)[:100]}",
+                     event_level="error")
+            st_after = _st()
+            done = sum(
+                1 for v in (st_after.get("items") or {}).values()
+                if v not in ("queued", "opening", "human_verify")
+                and not str(v).startswith(("解析", "下载", "等待", "移入",
+                                           "跳转", "打开", "出版商", "landing",
+                                           "resolving", "viewing", "重试")))
+            _mut(lambda s, _d=done: s.__setitem__("done", _d))
             try:
-                if st.get("state") != "error":
-                    db._conn.execute(
-                        "UPDATE jobs SET detail=? WHERE id=?",
-                        (f"total={st['total']} done={done} "
-                         f"current={st['current']}", batch_id))
-                    db._conn.commit()
+                if _st().get("state") != "error":
+                    with db.tx() as c:
+                        c.execute(
+                            "UPDATE jobs SET detail=? WHERE id=?",
+                            (f"total={len(paper_ids)} done={done} "
+                             f"current={st_after.get('current')}", batch_id))
             except Exception as db_e:
                 print(f"[cdp-batch #{batch_id}] detail update skipped: {db_e}",
-                      flush=True)
-            # this paper is settled: drop its card, so the panel reads as
-            # "下一张正在准备" instead of showing a finished paper's card
-            _close_panel(batch_id)
-        # an aborted batch (_abort_stale_ui) keeps its error state AND its
-        # instruction: overwriting them with "done / total=x done=y" would
-        # hide exactly what the user has to do next
-        if st.get("state") == "error" and st.get("detail"):
-            try:
-                db._conn.execute(
-                    "UPDATE jobs SET status='error', detail=? WHERE id=?",
-                    (st["detail"], batch_id))
-                db._conn.commit()
-            except Exception:
-                pass
-        elif st.get("state") != "error":
-            st["state"] = "done"
-            try:
-                db._conn.execute("UPDATE jobs SET status='done' WHERE id=?",
-                                 (batch_id,))
-                db._conn.commit()
-            except Exception as db_e:
-                print(f"[cdp-batch #{batch_id}] final status update skipped: "
-                      f"{db_e}", flush=True)
-        # per-batch unsupported-publisher report (user-requested collector)
-        _write_unsupported_report(cfg, batch_id, st)
-    except Exception as fatal:
-        # worker-level death (db lock, chrome gone): mark the batch and say
-        # so - remaining papers must not sit at queued forever
+                      file=sys.stderr, flush=True)
+            _close_panel(tid)
+    except Exception as fatal_err:
+        fatal = fatal_err
         import traceback
         tb = traceback.format_exc(limit=8)
-        print(f"[cdp-batch #{batch_id}] WORKER DIED:\n{tb}", flush=True)
+        print(f"[cdp-batch #{batch_id}] WORKER DIED:\n{tb}", file=sys.stderr,
+              flush=True)
         _append_batch_log(cfg, f"batch #{batch_id} WORKER DIED: "
                                f"{fatal}\n{tb}\n{'-'*70}")
-        for pid in paper_ids:
-            v = st["items"].get(pid)
-            if v in ("queued", "opening", "human_verify") or (
-                    v and (v.startswith(("解析", "下载", "等待", "移入",
-                                          "跳转", "打开", "出版商", "landing")))):
-                st["items"][pid] = "worker_died_re-run"
-        st["state"] = "error"
+
+        def mfatal(s):
+            for pid in paper_ids:
+                v = s["items"].get(pid)
+                if v in ("queued", "opening", "human_verify") or (
+                        isinstance(v, str) and v.startswith(
+                            ("解析", "下载", "等待", "移入", "跳转", "打开",
+                             "出版商", "landing", "resolving", "viewing",
+                             "重试"))):
+                    s["items"][pid] = "worker_died"
+            s["state"] = "error"
+            s["detail"] = f"worker died: {str(fatal)[:200]}"
+            s["cancelled"] = False
         try:
-            db._conn.execute(
-                "UPDATE jobs SET status='error', detail=? WHERE id=?",
-                (f"worker died: {str(fatal)[:200]}", batch_id))
-            db._conn.commit()
+            _mut(mfatal, event_type="worker_died",
+                 event_message=f"worker died: {str(fatal)[:200]}",
+                 event_level="error")
         except Exception:
             pass
     finally:
-        st["current"] = None
-        st["state"] = "done" if st.get("state") == "running" else st["state"]
-        if downloader:
+        if not aborted and not finished_early:
+            try:
+                task_end = tasks_service.get_task(db, tid)
+            except Exception:
+                task_end = {}
+            if task_end.get("status") in tasks_service.TERMINAL_STATUSES:
+                aborted = True
+                leave_open = bool(task_end.get("inspection_required")
+                                  or task_end.get("status") == "interrupted")
+            st_end = _st()
+            cancelled_now = bool(st_end.get("cancelled")
+                                 or task_end.get("cancel_requested"))
+            if fatal is not None:
+                final_status = "interrupted"
+                inspection = True
+                leave_open = True
+                error_code = "WORKER_DIED"
+                error_message = st_end.get("detail") or (
+                    f"worker died: {str(fatal)[:200]}")
+                job_status = "error"
+                job_detail = f"worker died: {str(fatal)[:200]}"
+            elif st_end.get("state") == "error":
+                final_status = "failed"
+                inspection = False
+                error_code = "CDP_ERROR"
+                error_message = st_end.get("detail") or "cdp batch error"
+                job_status = "error"
+                job_detail = st_end.get("detail") or error_message
+            elif cancelled_now:
+                final_status = "cancelled"
+                inspection = False
+                error_code = ""
+                error_message = ""
+                job_status = "done"
+                job_detail = f"total={len(paper_ids)} done={st_end.get('done', 0)}"
+
+                def mdone(s):
+                    s["state"] = "done"
+                    s["current"] = None
+                _mut(mdone)
+                st_end = _st()
+            else:
+                items = tasks_service.list_items(db, tid)
+                final_status = _cdp_derive_status(items)
+                inspection = False
+                error_code = ""
+                error_message = ""
+                job_status = "done"
+                job_detail = f"total={len(paper_ids)} done={st_end.get('done', 0)}"
+
+                def mdone2(s):
+                    s["state"] = "done"
+                    s["current"] = None
+                _mut(mdone2)
+                st_end = _st()
+
+            if final_status == "interrupted":
+                try:
+                    t = tasks_service.get_task(db, tid)
+                    if t["status"] == "interrupted" or t.get("inspection_required"):
+                        aborted = True
+                except Exception:
+                    pass
+            if not aborted:
+                result = {
+                    "total": len(paper_ids),
+                    "done": int(st_end.get("done") or 0),
+                    "items": {str(k): v for k, v in (st_end.get("items") or {}).items()},
+                    "skipped": list(st_end.get("skipped") or []),
+                    "unsupported_seen": dict(st_end.get("unsupported_seen") or {}),
+                    "cancelled": cancelled_now,
+                    "interrupted": final_status == "interrupted",
+                    "inspection_required": bool(inspection),
+                    "error": st_end.get("detail") or "",
+                }
+                try:
+                    final_task = tasks_service.get_task(db, tid)
+                except Exception:
+                    final_task = {}
+                try:
+                    _cdp_finish(
+                        tid, final_status, result=result,
+                        error_code=error_code, error_message=error_message,
+                        inspection_required=inspection,
+                        cancelled=cancelled_now, job_status=job_status,
+                        job_detail=job_detail,
+                        event_message=(error_message or
+                                       f"cdp batch finished: {final_status}"),
+                        event_level="error" if error_code else "info",
+                        worker_id=manager.boot_id)
+                except Exception:
+                    pass
+                if final_status == "interrupted":
+                    leave_open = True
+                try:
+                    _write_unsupported_report(cfg, batch_id, st_end)
+                except Exception:
+                    pass
+        if downloader and not leave_open:
             try:
                 downloader.stop()
             except Exception:
                 pass
-        # 收尾:只关本项目启动的代理,用户自己的代理进程不动
-        proxy_mod.release_proxy(proxy_handle)
+        if proxy_handle is not None and not leave_open:
+            try:
+                proxy_mod.release_proxy(proxy_handle)
+            except Exception:
+                pass
 
 
-@app.post("/api/shutdown")
+@v1_router.post("/shutdown")
 def api_shutdown() -> dict:
-    """User-facing full stop from the web UI: cancel running batches, kill
+    """User-facing full stop from the app window / API: cancel running batches, kill
     every dedicated-Chrome instance, then exit the server process.
 
     Closing the browser tab alone leaves uvicorn running (and on a network
@@ -2739,16 +3730,24 @@ def api_shutdown() -> dict:
     import threading
     import time as _t
 
-    # chain-framework batches stop after the paper they are on (lithub/acquire)
-    from .acquire import runner as _acquire_runner
-    _acquire_runner.cancel_all()
-
-    for st in _cdp_batches.values():
-        st["cancelled"] = True
-        st["event"].set()   # release any domain-gate wait immediately
+    ctx_now = core_bootstrap.current_context()
+    if ctx_now is not None and not getattr(ctx_now, "closed", False):
+        try:
+            ctx_now.task_manager.cancel_all()
+        except Exception:
+            pass
 
     def _stop() -> None:
         _t.sleep(1.5)       # let the HTTP response reach the browser first
+        # cancel + bounded wait for background tasks BEFORE closing the
+        # database / releasing the lock (os._exit below bypasses lifespan).
+        try:
+            ctx = core_bootstrap.current_context()
+            if ctx is not None and not getattr(ctx, "closed", False):
+                ctx.task_manager.cancel_all()
+            wait_all_batches(10)
+        except Exception:
+            pass
         try:
             subprocess.run(
                 ["powershell", "-NoProfile", "-Command",
@@ -2760,7 +3759,15 @@ def api_shutdown() -> dict:
                 capture_output=True, timeout=25)
         except Exception:
             pass  # best effort: the dedicated Chrome dies with the console too
-        os._exit(0)         # release the db lock with the process
+        # Close DB + release the write lock (clears data/.lithub.lock JSON)
+        # before os._exit, which would otherwise skip every finally block.
+        ctx = core_bootstrap.current_context()
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+        os._exit(0)
 
     threading.Thread(target=_stop, daemon=True).start()
     return {"status": "shutting_down",
@@ -2776,40 +3783,30 @@ class GroupBody(BaseModel):
     criteria: dict = Field(default_factory=dict)
 
 
-@app.get("/api/groups")
+@v1_router.get("/groups")
 def groups_list(kind: str = Query(None, pattern="^(manual|smart|search)$")) -> list[dict]:
-    groups = db.list_groups()
-    if kind:
-        groups = [g for g in groups if g["kind"] == kind]
-    return groups
+    return library_service.list_groups(db, kind)
 
 
-@app.post("/api/groups")
+@v1_router.post("/groups")
 def groups_create(body: GroupBody) -> dict:
     try:
-        gid = db.create_group(body.name, body.kind, body.criteria)
+        return library_service.create_group(db, body.name, body.kind, body.criteria)
     except ValueError as e:
         raise HTTPException(422, str(e))
-    return {"group_id": gid, **db.group_row(gid)}
 
 
-@app.patch("/api/groups/{group_id}")
+@v1_router.patch("/groups/{group_id}")
 def groups_update(group_id: int, body: dict) -> dict:
-    if not db.group_row(group_id):
+    row = library_service.update_group(db, group_id, body)
+    if row is None:
         raise HTTPException(404, "group not found")
-    if body.get("name"):
-        db.rename_group(group_id, body["name"])
-    if "criteria" in body and db.group_row(group_id)["kind"] == "smart":
-        with db.tx() as c:
-            c.execute("UPDATE groups SET criteria=? WHERE id=?",
-                      (json.dumps(body["criteria"], ensure_ascii=False),
-                       group_id))
-    return db.group_row(group_id)
+    return row
 
 
-@app.delete("/api/groups/{group_id}")
+@v1_router.delete("/groups/{group_id}")
 def groups_delete(group_id: int) -> dict:
-    ok = db.delete_group(group_id)
+    ok = library_service.delete_group(db, group_id)
     if not ok:
         raise HTTPException(404, "group not found")
     return {"ok": True, "note": "分组已删除(仅解绑,文献未动)"}
@@ -2820,88 +3817,189 @@ class GroupPapersBody(BaseModel):
     action: str = Field("add", pattern="^(add|remove)$")
 
 
-@app.post("/api/groups/{group_id}/papers")
+@v1_router.post("/groups/{group_id}/papers")
 def groups_papers(group_id: int, body: GroupPapersBody) -> dict:
-    if not db.group_row(group_id):
+    res = library_service.group_papers(db, group_id, body.paper_ids, body.action)
+    if res is None:
         raise HTTPException(404, "group not found")
-    n = (db.group_add_papers(group_id, body.paper_ids)
-         if body.action == "add"
-         else db.group_remove_papers(group_id, body.paper_ids))
-    return {"changed": n}
+    return res
 
 
 class AdoptBody(BaseModel):
     paper_ids: list[int] | None = None   # None = all papers
 
 
-@app.post("/api/library/adopt")
+@v1_router.post("/library/adopt")
 def library_adopt(body: AdoptBody) -> dict:
-    """Copy pdf/md assets into the managed library, title-named (phase-8 §1).
-    Idempotent by sha256; originals untouched; no DB row changes."""
-    from . import managed_v2 as mv2
-    if body.paper_ids is None:
-        return mv2.migrate_all(cfg, db)
-    stats = {"total": len(body.paper_ids), "pdf_copied": 0, "pdf_skipped": 0,
-             "pdf_missing": 0, "md_copied": 0, "md_skipped": 0,
-             "no_pdf_papers": [], "errors": []}
-    for pid in body.paper_ids:
-        try:
-            r = mv2.migrate_paper(cfg, db, pid)
-            if r["pdf"] == "copied":
-                stats["pdf_copied"] += 1
-            elif r["pdf"] == "skipped_same":
-                stats["pdf_skipped"] += 1
-            elif r["pdf"] in (None, "source_missing"):
-                stats["pdf_missing"] += 1
-            if r["md"] == "copied":
-                stats["md_copied"] += 1
-            elif r["md"] == "skipped_same":
-                stats["md_skipped"] += 1
-        except Exception as e:
-            stats["errors"].append({"paper_id": pid, "detail": str(e)[:200]})
-    return stats
+    """Copy pdf/md assets into the managed library, title-named (idempotent)."""
+    return library_service.library_adopt(cfg, db, body.paper_ids)
 
 
-@app.post("/api/library/migrate")
+@v1_router.post("/library/migrate")
 def library_migrate() -> dict:
-    """Phase-8 §1.2 full migration: every paper's pdf -> data/library/{title}.pdf,
-    md -> data/mineru/{title}.md (pure disk mirror, no DB row changes;
-    idempotent by sha256). Returns copy/skip/missing stats + error list."""
-    from . import managed_v2 as mv2
-    stats = mv2.migrate_all(cfg, db)
-    stats["bytes_library"] = sum(
-        f.stat().st_size for f in mv2.library_root(cfg).glob("*.pdf")
-        if f.is_file())
-    stats["bytes_mineru"] = sum(
-        f.stat().st_size for f in mv2.mineru_root(cfg).glob("*.md")
-        if f.is_file())
-    return stats
+    """Full managed-copy migration (pure disk mirror, no DB row changes)."""
+    return library_service.library_migrate(cfg, db)
 
 
-@app.get("/api/library/verify")
+@v1_router.get("/library/verify")
 def library_verify() -> dict:
-    """Phase-8 §1.2 consistency: title-named copy on disk OR resolvable
-    source for every indexed pdf/md; missing counts must be 0."""
-    from . import managed_v2 as mv2
-    return mv2.verify_library(cfg, db)
+    """Consistency: title-named copy on disk OR resolvable source for every file."""
+    return library_service.library_verify(cfg, db)
 
 
-@app.post("/api/import/pdf")
+@v1_router.post("/import/pdf")
 async def import_pdf(files: list[UploadFile] = File(...),
-                     enrich: bool = Query(True)) -> dict:
-    """Upload one or more PDFs -> managed library -> paper records.
-    Dedup by sha256; folder key from the filename (auto -2 on conflict);
-    metadata from filename heuristics + optional Crossref/OpenAlex."""
+                     enrich: bool = Query(True),
+                     operation_key: str | None = Query(None)) -> dict:
+    """Upload one or more PDFs -> AssetStore content assets -> paper records.
+
+    Each upload batch is recorded as a persistent ``import_pdf`` task; the
+    AssetStore ``operation_key`` idempotency semantics are preserved.
+    """
+    manager = _task_manager()
+    names = [(f.filename or "unnamed.pdf") for f in files[:50]]
+    task, reused = tasks_service.create_task(
+        db, task_type="import_pdf",
+        params={"files": names, "enrich": bool(enrich),
+                "operation_key": operation_key},
+        items=[{"item_key": f"{i}:{nm}", "item_type": "file"}
+               for i, nm in enumerate(names)],
+        created_by="api", check_paper_conflict=False)
+    tid = int(task["id"])
+    if reused and task["status"] in tasks_service.TERMINAL_STATUSES and \
+            isinstance((task.get("result") or {}).get("results"), list):
+        return {"results": task["result"]["results"]}
+    started = tasks_service.start_task(db, tid, manager.boot_id)
+    try:
+        out = await _import_pdf_core(files, enrich, operation_key)
+    except Exception as e:
+        try:
+            tasks_service.finish_task(
+                db, tid, "failed",
+                result={"error": f"{type(e).__name__}: {e}"},
+                worker_id=manager.boot_id, error_code="IMPORT_PDF_FAILED",
+                error_message=f"{type(e).__name__}: {e}",
+                event_level="error")
+        except Exception:
+            pass
+        raise
+    if started.get("started"):
+        results = out.get("results") or []
+        for i, r in enumerate(results):
+            key = f"{i}:{names[i] if i < len(names) else ''}"
+            ok = r.get("status") in ("imported", "duplicate_skipped")
+            try:
+                tasks_service.update_item(
+                    db, tid, item_key=key,
+                    status="succeeded" if ok else "failed",
+                    outcome=str(r.get("status") or ""),
+                    reason=str(r.get("error") or ""), result=r,
+                    finished=True,
+                    event_type="item_succeeded" if ok else "item_failed",
+                    event_message=f"{r.get('file')}: {r.get('status')}")
+                if r.get("paper_id"):
+                    with db.tx() as c:
+                        c.execute(
+                            "UPDATE task_items SET paper_id=?, active=0 "
+                            "WHERE task_id=? AND item_key=?",
+                            (int(r["paper_id"]), tid, key))
+            except Exception:
+                pass
+        items_now = tasks_service.list_items(db, tid)
+        final_status = tasks_service.derive_terminal_status(items_now)
+        tasks_service.finish_task(
+            db, tid, final_status,
+            result={"results": results, "count": len(results)},
+            worker_id=manager.boot_id,
+            event_message=f"import_pdf: {len(results)} file(s)")
+        try:
+            _task_finalize_manifest(tid)
+        except Exception:
+            pass
+    return out
+
+
+async def _import_pdf_core(files: list[UploadFile],
+                           enrich: bool,
+                           operation_key: str | None) -> dict:
+    """Upload one or more PDFs -> AssetStore content assets -> paper records.
+
+    Schema v2: every upload creates a content-addressed asset
+    (``data/library/{asset_id}.pdf``) and a ``paper_assets`` link; title
+    changes are metadata-only and never rename/move the file.  Legacy v1
+    databases keep the old title-named behaviour until explicitly migrated.
+    """
     from . import scanner as sc
     from .importer import sha256_of, enrich_from_remotes, FTS_MD_LIMIT
 
     results = []
-    for up in files[:50]:
+    for idx, up in enumerate(files[:50]):
         name = up.filename or "unnamed.pdf"
         stem = sc.parse_name(Path(name).stem)
         data = await up.read()
         import hashlib
+        import uuid as _uuid
         sha = hashlib.sha256(data).hexdigest()
+        if db.is_v2:
+            from .asset_store import AssetStore
+            store = AssetStore(cfg, db)
+            op_key = (operation_key if operation_key and len(files) == 1
+                      else (f"{operation_key}:{idx}" if operation_key
+                            else f"import-pdf:{_uuid.uuid4().hex}"))
+            folder = None
+            try:
+                op = db._conn.execute(
+                    "SELECT result_json FROM asset_operations WHERE caller_id=? "
+                    "AND operation_type='upload' AND idempotency_key=?",
+                    ("import-api", op_key)).fetchone()
+                if op:
+                    old_pid = (json.loads(op["result_json"] or "{}")
+                               .get("paper_id"))
+                    if old_pid:
+                        prow = db.paper_row(int(old_pid))
+                        if prow:
+                            folder = prow["folder"]
+            except Exception:
+                folder = None
+            if not folder:
+                folder = db.unique_folder_key(Path(name).stem, "pdf-upload")
+            upres = store.upload_pdf(
+                paper_id=None, folder=folder, import_root="pdf-upload",
+                filename=name, data=data, replace=True,
+                idempotency_key=op_key, caller_id="import-api",
+                source_ref=name)
+            pid = int(upres["paper_id"])
+            parsed = sc.parse_name(Path(name).stem)
+            if parsed.title:
+                db.set_field(pid, "title", parsed.title, "filename",
+                             parsed.confidence)
+            if parsed.year:
+                db.set_field(pid, "year", parsed.year, "filename",
+                             parsed.confidence)
+            enr = {}
+            if enrich:
+                try:
+                    enr = enrich_from_remotes(
+                        db, pid,
+                        crossref_mailto=cfg.get("connectors.crossref.mailto"),
+                        openalex_mailto=cfg.get("connectors.openalex.mailto"))
+                except Exception as e:
+                    enr = {"error": str(e)[:120]}
+            _classify_and_set(pid, Path(name).stem, None)
+            if clf.parse_bibtex_filename(Path(name).stem) or \
+                    clf.detect_truncation(Path(name).stem):
+                _smart_title_fixup(pid, Path(name).stem)
+            db.reindex_fts(pid)
+            results.append({
+                "file": name, "status": "imported", "paper_id": pid,
+                "folder": folder, "enrich": enr,
+                "asset_id": upres.get("asset_id"),
+                "link_id": upres.get("link_id"),
+                "sha256": upres.get("sha256"),
+                "size": upres.get("size"),
+            })
+            continue
+        # ---- legacy v1 path (unmigrated database) --------------------------
         if db.file_sha_exists(sha, "pdf"):
             results.append({"file": name, "status": "duplicate_skipped"})
             continue
@@ -2967,61 +4065,31 @@ class BatchEnrichBody(BaseModel):
     limit: int = Field(10, ge=1, le=50)
 
 
-@app.post("/api/enrich/batch")
+@v1_router.post("/enrich/batch")
 def enrich_batch(body: BatchEnrichBody) -> dict:
-    """Batch DOI completion (phase-4): papers WITHOUT a doi, skipping CJK
-    titles (Crossref weak coverage), Crossref+OpenAlex per paper, rate
-    limited to <=10 calls/min (6s spacing), every call booked in api_usage.
-    Elsevier never participates. Long-running: limit<=50 (<=5 min)."""
-    import re as _re
-    import time as _time
-    cjk = _re.compile(r"[\u4e00-\u9fff]")
-    todo = [r for r in db.list_papers(sort="year_desc")
-            if not r["doi_normalized"]
-            and (r["title"] or "")
-            and not cjk.search(r["title"])]
-    attempted = new_dois = 0
-    results = []
-    for r in todo[:body.limit]:
-        if attempted and attempted % 10 == 0:
-            _time.sleep(60)  # hard rate cap: <=10 crossref calls per minute
-        elif attempted:
-            _time.sleep(6)
-        attempted += 1
-        try:
-            out = imp.enrich_from_remotes(
-                db, r["id"],
-                crossref_mailto=cfg.get("connectors.crossref.mailto"),
-                openalex_mailto=cfg.get("connectors.openalex.mailto"))
-            got = db.paper_row(r["id"])["doi_normalized"]
-            if got:
-                new_dois += 1
-            results.append({"folder": r["folder"], "doi": got,
-                            "crossref": out.get("crossref", {}).get("status"),
-                            "openalex": out.get("openalex", {}).get("status")})
-            db.reindex_fts(r["id"])
-        except Exception as e:
-            results.append({"folder": r["folder"], "error": str(e)[:150]})
+    """Batch DOI completion recorded as a persistent ``enrich_batch`` task."""
+    _task, out = operations_service.run_enrich_batch(
+        cfg, db, _task_manager(), body.limit, created_by="api")
     db.create_job("enrich_batch", None, "done",
-                  f"attempted={attempted} new_dois={new_dois}")
-    return {"attempted": attempted, "new_dois": new_dois,
-            "remaining_unprocessed": max(0, len(todo) - body.limit),
-            "results": results}
+                  f"attempted={out.get('attempted', 0)} "
+                  f"new_dois={out.get('new_dois', 0)}")
+    return out
 
 
-@app.get("/api/duplicates/files")
+@v1_router.get("/duplicates/files")
 def duplicates_files(limit: int = Query(100, ge=1, le=2000)) -> dict:
     """Same-sha256 file groups (byte-identical copies across/inside papers)."""
-    groups = db.duplicate_file_groups()
-    return {"count": len(groups), "items": groups[:limit]}
+    return merge_service.duplicate_file_groups(db, limit)
 
 
-@app.post("/api/merge/{keep_id}/{drop_id}")
+@v1_router.post("/merge/{keep_id}/{drop_id}")
 def merge_papers(keep_id: int, drop_id: int) -> dict:
     """Merge drop into keep (human decision). Files move in the DATABASE only;
-    originals on disk are untouched; empty fields are filled, never overwritten."""
+    originals on disk are untouched; empty fields are filled, never overwritten.
+    Recorded as a persistent ``merge`` task (task audit survives the merge)."""
     try:
-        result = db.merge_papers(keep_id, drop_id)
+        _task, result = operations_service.run_merge(
+            cfg, db, _task_manager(), keep_id, drop_id, created_by="api")
     except ValueError as e:
         raise HTTPException(422, str(e))
     except KeyError:
@@ -3029,7 +4097,7 @@ def merge_papers(keep_id: int, drop_id: int) -> dict:
     return result
 
 
-@app.post("/api/files/{file_id}/status")
+@v1_router.post("/files/{file_id}/status")
 def set_file_status(file_id: int, body: dict[str, str]) -> dict:
     """Mark a file row as duplicate/ignored, or restore it to 'indexed'.
     Pure bookkeeping - the file on disk is never touched."""
@@ -3048,15 +4116,16 @@ def set_file_status(file_id: int, body: dict[str, str]) -> dict:
 from . import citations as cite  # noqa: E402
 
 
-@app.get("/api/papers/{paper_id}/cite")
+@v1_router.get("/papers/{paper_id}/cite")
 def paper_cite(paper_id: int,
                format: str = Query("bibtex", pattern="^(bibtex|gbt7714)$")) -> dict:
-    row = _paper_or_404(paper_id)
-    text = cite.to_bibtex(row) if format == "bibtex" else cite.to_gbt7714(row)
-    return {"paper_id": paper_id, "format": format, "text": text}
+    try:
+        return papers_service.cite_paper(db, paper_id, format)
+    except papers_service.PaperNotFound:
+        raise HTTPException(404, f"paper {paper_id} not found")
 
 
-@app.get("/api/export/citations")
+@v1_router.get("/export/citations")
 def export_citations(ids: str = Query(..., min_length=1),
                      format: str = Query("bibtex", pattern="^(bibtex|gbt7714)$")):
     """Bulk citation export as a plain-text download."""
@@ -3067,17 +4136,7 @@ def export_citations(ids: str = Query(..., min_length=1),
         raise HTTPException(422, "ids must be comma-separated integers")
     if not id_list:
         raise HTTPException(422, "ids is empty")
-    chunks = []
-    for pid in id_list[:500]:
-        row = db.paper_row(pid)
-        if not row:
-            continue
-        row["authors"] = [r["name"] for r in db._conn.execute(
-            "SELECT a.name FROM paper_authors pa JOIN authors a ON a.id=pa.author_id "
-            "WHERE pa.paper_id=? ORDER BY pa.position", (pid,))]
-        chunks.append(cite.to_bibtex(row) if format == "bibtex"
-                      else cite.to_gbt7714(row))
-    body = ("\n\n".join(chunks) + "\n") if chunks else ""
+    body = papers_service.export_citations(db, id_list, format)
     return PlainTextResponse(body, media_type="text/plain; charset=utf-8",
                              headers={"Content-Disposition":
                                       f'attachment; filename="citations.{format}.txt"'})
@@ -3127,7 +4186,7 @@ def _ai_endpoint(paper_id: int | None, kind: str, system: str, user: str,
     return result
 
 
-@app.get("/api/ai/status")
+@v1_router.get("/ai/status")
 def ai_status() -> dict:
     provider = _ai_provider()
     configured = (provider.provider == "ollama"
@@ -3145,7 +4204,7 @@ def ai_status() -> dict:
                       "知识库问答检索为 FTS(向量索引为后续候选)"))}
 
 
-@app.post("/api/ai/{paper_id}/summarize")
+@v1_router.post("/ai/{paper_id}/summarize")
 def ai_summarize(paper_id: int) -> dict:
     provider, md_text = _ai_guard(paper_id)
     system, user = ai_mod.build_summary_prompt(md_text or "(该文献暂无 Markdown 正文)")
@@ -3160,7 +4219,7 @@ def ai_summarize(paper_id: int) -> dict:
     return result
 
 
-@app.post("/api/ai/{paper_id}/keypoints")
+@v1_router.post("/ai/{paper_id}/keypoints")
 def ai_keypoints(paper_id: int) -> dict:
     provider, md_text = _ai_guard(paper_id)
     system, user = ai_mod.build_keypoints_prompt(md_text or "(该文献暂无 Markdown 正文)")
@@ -3168,7 +4227,7 @@ def ai_keypoints(paper_id: int) -> dict:
                         max_tokens=1536)
 
 
-@app.post("/api/ai/{paper_id}/tags")
+@v1_router.post("/ai/{paper_id}/tags")
 def ai_tags(paper_id: int) -> dict:
     provider, md_text = _ai_guard(paper_id)
     system, user = ai_mod.build_tags_prompt(md_text or "(该文献暂无 Markdown 正文)")
@@ -3181,15 +4240,14 @@ def ai_tags(paper_id: int) -> dict:
             "note": "建议标签;点击\"应用\"才会写入文献标签"}
 
 
-@app.get("/api/papers/{paper_id}/similar")
+@v1_router.get("/papers/{paper_id}/similar")
 def similar_papers(paper_id: int, top: int = Query(5, ge=1, le=20)) -> dict:
     """Top-N similar papers with scores (title/abstract/keywords weighted
     token similarity + same-journal bonus; no external model dependency)."""
-    _paper_or_404(paper_id)
-    items = db.similar_papers(paper_id, top=top)
-    return {"paper_id": paper_id, "count": len(items), "items": items,
-            "method": "token-Jaccard(title 0.5/abstract 0.3/keywords 0.2)"
-                      "+0.1 same-journal, CJK bigrams;无外部模型依赖"}
+    try:
+        return papers_service.similar(db, paper_id, top=top)
+    except papers_service.PaperNotFound:
+        raise HTTPException(404, f"paper {paper_id} not found")
 
 
 class AiAskBody(BaseModel):
@@ -3198,7 +4256,7 @@ class AiAskBody(BaseModel):
 
 # registered BEFORE the parameterized {paper_id}/ask route, otherwise
 # "/api/ai/kb/ask" is captured as paper_id="kb" -> 422
-@app.post("/api/ai/kb/ask")
+@v1_router.post("/ai/kb/ask")
 def ai_kb_ask(body: AiAskBody) -> dict:
     """Knowledge-base Q&A: FTS top-5 retrieval over all indexed markdown,
     then one AI call with the snippets. Vector index is a future candidate."""
@@ -3228,7 +4286,7 @@ def ai_kb_ask(body: AiAskBody) -> dict:
     return result
 
 
-@app.post("/api/ai/{paper_id}/ask")
+@v1_router.post("/ai/{paper_id}/ask")
 def ai_ask(paper_id: int, body: AiAskBody) -> dict:
     """Q&A over the paper's markdown - context is the QUESTION-RELEVANT
     chunks (selected locally), and the used chunks are returned as citations."""
@@ -3241,6 +4299,829 @@ def ai_ask(paper_id: int, body: AiAskBody) -> dict:
     return result
 
 
-def open_browser() -> None:  # used by start.bat flow via env flag
-    if cfg.get("app.open_browser"):
-        webbrowser.open(f"http://{cfg.get('app.host')}:{cfg.get('app.port')}")
+# ------------------------- 2.0-b2 tasks / tools API -----------------------
+
+def _principal(request: Request) -> dict:
+    p = getattr(request.state, "principal", None)
+    if not p or not p.get("client_id"):
+        raise HTTPException(401, "auth_required")
+    return p
+
+
+def _ctx_or_503():
+    try:
+        return core_bootstrap.require_context()
+    except core_bootstrap.BootstrapError as e:
+        raise HTTPException(e.status_code or 503, str(e))
+
+
+# ---- auth handshakes (UI session / CLI TTY proof) ----
+@v1_router.post("/auth/ui-sessions")
+def auth_ui_session(request: Request) -> dict:
+    p = _principal(request)
+    if p.get("credential_type") != "desktop_owner":
+        raise HTTPException(403, "only desktop_owner may open a UI session")
+    ctx = _ctx_or_503()
+    res = ctx.ui_sessions.issue(p["client_id"], "desktop_owner")
+    return {"ok": True, "credential_type": "desktop_owner", **res}
+
+
+class CliTtyBeginBody(BaseModel):
+    request_id: str | None = None
+
+
+class CliTtyCompleteBody(BaseModel):
+    proof_id: str
+    response: str
+    request_id: str | None = None
+
+
+@v1_router.post("/auth/cli-tty/begin")
+def auth_cli_tty_begin(body: CliTtyBeginBody, request: Request) -> dict:
+    p = _principal(request)
+    if p.get("credential_type") != "cli_owner":
+        raise HTTPException(403, "only cli_owner may begin a CLI TTY proof")
+    ctx = _ctx_or_503()
+    res = ctx.cli_tty.begin(p["client_id"], request_id=body.request_id)
+    return {"ok": True, **res}
+
+
+@v1_router.post("/auth/cli-tty/complete")
+def auth_cli_tty_complete(body: CliTtyCompleteBody, request: Request) -> dict:
+    p = _principal(request)
+    if p.get("credential_type") != "cli_owner":
+        raise HTTPException(403, "only cli_owner may complete a CLI TTY proof")
+    ctx = _ctx_or_503()
+    res = ctx.cli_tty.complete(body.proof_id, body.response,
+                               client_id=p["client_id"],
+                               request_id=body.request_id)
+    if not res.get("ok"):
+        raise ToolError("cli_tty_invalid",
+                        f"CLI TTY proof rejected ({res.get('reason')})",
+                        status_code=403, details={"reason": res.get("reason")})
+    return {"ok": True, **res}
+
+
+# ---- persistent tasks API ----
+class TaskCreateBody(BaseModel):
+    task_type: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    paper_ids: list[int] | None = None
+    idempotency_key: str | None = None
+
+
+class TaskRetryBody(BaseModel):
+    item_ids: list[int] | None = None
+    inspection_acknowledged: bool = False
+    idempotency_key: str | None = None
+
+
+class TaskCleanupBody(BaseModel):
+    force: bool = False
+
+
+REGISTERED_TASK_TYPES = (
+    "convert_md", "acquire", "acquire_legacy", "cdp_batch",
+    "import_folder", "enrich_batch", "index_rebuild", "merge", "merge_undo",
+)
+
+
+@v1_router.get("/tasks")
+def tasks_list(status: str | None = None, task_type: str | None = None,
+               paper_id: int | None = None, legacy_job_id: int | None = None,
+               limit: int = Query(50, ge=1, le=500),
+               offset: int = Query(0, ge=0)) -> dict:
+    st = None
+    if status:
+        st = [s.strip() for s in status.split(",") if s.strip()]
+        st = st if len(st) > 1 else (st[0] if st else None)
+    rows = tasks_service.list_tasks(
+        db, status=st, task_type=task_type, paper_id=paper_id,
+        legacy_job_id=legacy_job_id, limit=limit, offset=offset)
+    return {"tasks": rows, "count": len(rows), "limit": limit,
+            "offset": offset}
+
+
+def _task_paper_ids(params: dict, *, field: str = "paper_ids") -> list[int]:
+    raw = params.get(field)
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise tasks_service.TaskInvalid(f"{field} must be an array of integers")
+    out: list[int] = []
+    for x in raw:
+        if isinstance(x, bool):
+            raise tasks_service.TaskInvalid(f"{field} must contain integers")
+        if isinstance(x, int):
+            out.append(int(x))
+        elif isinstance(x, str) and x.strip().lstrip("-").isdigit():
+            out.append(int(x.strip()))
+        else:
+            raise tasks_service.TaskInvalid(f"{field} must contain integers")
+    return out
+
+
+def _task_int(params: dict, key: str) -> int:
+    raw = params.get(key)
+    if isinstance(raw, bool):
+        raise tasks_service.TaskInvalid(f"{key} must be an integer")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise tasks_service.TaskInvalid(f"{key} must be an integer")
+
+
+def _run_index_rebuild_sync(params: dict, *, created_by: str = "api") -> dict:
+    pids = _task_paper_ids(params)
+    raw_aids = params.get("asset_ids") or []
+    if not isinstance(raw_aids, list):
+        raise tasks_service.TaskInvalid("asset_ids must be an array")
+    aids = [str(x) for x in raw_aids if str(x).strip()]
+    if not pids and not aids:
+        raise tasks_service.TaskInvalid(
+            "index_rebuild needs paper_ids or asset_ids")
+    # validate paper ids exist before inserting items (FK)
+    valid_pids = []
+    missing = []
+    for pid in dict.fromkeys(pids):
+        if db.paper_row(pid):
+            valid_pids.append(pid)
+        else:
+            missing.append(pid)
+    if missing:
+        raise tasks_service.TaskInvalid(
+            f"paper(s) not found: {missing}", details={"missing": missing})
+    for aid in aids:
+        if not db._conn.execute("SELECT 1 FROM assets WHERE asset_id=?",
+                                (aid,)).fetchone():
+            raise tasks_service.TaskInvalid(
+                f"asset not found: {aid}",
+                details={"missing_assets": [aid]})
+    items = ([{"item_key": f"paper:{pid}", "paper_id": pid,
+               "item_type": "paper"} for pid in valid_pids]
+             + [{"item_key": f"asset:{aid}", "item_type": "asset"}
+                for aid in dict.fromkeys(aids)])
+    task, reused = tasks_service.create_task(
+        db, task_type="index_rebuild",
+        params={"paper_ids": valid_pids, "asset_ids": list(dict.fromkeys(aids))},
+        items=items, created_by=created_by)
+    tid = int(task["id"])
+    if reused and task["status"] in tasks_service.TERMINAL_STATUSES:
+        return tasks_service.get_task(db, tid, include_items=True)
+    manager = _task_manager()
+    started = tasks_service.start_task(db, tid, manager.boot_id)
+    if not started.get("started"):
+        return tasks_service.get_task(db, tid, include_items=True)
+    try:
+        for it in tasks_service.list_items(db, tid):
+            if manager.should_stop(tid):
+                break
+            key = it["item_key"]
+            try:
+                if key.startswith("paper:"):
+                    r = db.rebuild_paper_body(int(it["paper_id"]), cfg=cfg,
+                                              root=cfg.root)
+                    tasks_service.update_item(
+                        db, tid, item_key=key, status="succeeded",
+                        outcome=str(r.get("status") or "rebuilt"), result=r,
+                        finished=True, event_type="item_succeeded",
+                        event_message=f"paper {it['paper_id']} index rebuilt")
+                else:
+                    aid = key.split(":", 1)[1]
+                    r = db.validate_asset(aid, cfg=cfg, root=cfg.root,
+                                          fanout=True)
+                    ok = bool(r.get("ok", True))
+                    tasks_service.update_item(
+                        db, tid, item_key=key,
+                        status="succeeded" if ok else "failed",
+                        outcome="validated" if ok else "error",
+                        reason=str(r.get("error") or ""), result=r,
+                        finished=True, event_type="item_succeeded" if ok
+                        else "item_failed",
+                        event_message=f"asset {aid} validated ok={ok}")
+            except Exception as e:
+                tasks_service.update_item(
+                    db, tid, item_key=key, status="failed", outcome="error",
+                    reason=f"{type(e).__name__}: {e}", finished=True,
+                    event_type="item_failed",
+                    event_message=f"{key}: {type(e).__name__}: {e}",
+                    event_level="error")
+    finally:
+        items_now = tasks_service.list_items(db, tid)
+        final_status = tasks_service.derive_terminal_status(items_now)
+        tasks_service.finish_task(
+            db, tid, final_status,
+            result={"rebuilt": sum(1 for i in items_now
+                                   if i["status"] == "succeeded"),
+                    "failed": sum(1 for i in items_now
+                                  if i["status"] == "failed")},
+            worker_id=manager.boot_id,
+            event_message=f"index rebuild finished: {final_status}")
+        try:
+            _task_finalize_manifest(tid)
+        except Exception:
+            pass
+    return tasks_service.get_task(db, int(tid), include_items=True)
+
+
+RETRYABLE_TASK_TYPES = ("acquire", "acquire_legacy", "convert_md", "cdp_batch")
+
+
+def _retry_task_impl(orig: dict, body: TaskRetryBody,
+                     created_by: str) -> dict:
+    orig_id = int(orig["id"])
+    if orig["status"] in tasks_service.ACTIVE_STATUSES:
+        raise tasks_service.TaskConflict(
+            f"task {orig_id} is still active ({orig['status']}); cancel it first",
+            code="TASK_ACTIVE", details={"status": orig["status"]})
+    if orig.get("inspection_required") and not body.inspection_acknowledged:
+        raise tasks_service.TaskInspectionRequired(
+            f"task {orig_id} requires human inspection before retrying; "
+            "pass inspection_acknowledged=true to confirm you inspected the "
+            "browser/pending state",
+            details={"task_id": orig_id, "inspection_required": True})
+    items = tasks_service.list_items(db, orig_id)
+    if body.item_ids:
+        wanted = {int(x) for x in body.item_ids}
+        selected = [it for it in items if int(it["id"]) in wanted]
+        if len(selected) != len(wanted):
+            raise tasks_service.TaskInvalid(
+                "unknown item_ids for this task",
+                details={"requested": sorted(wanted),
+                         "items": [int(it["id"]) for it in items]})
+    else:
+        selected = [it for it in items
+                    if it["status"] in ("failed", "interrupted", "cancelled",
+                                        "expired", "queued")
+                    and it.get("outcome") != "skipped_by_user"]
+    if not selected:
+        raise tasks_service.TaskConflict(
+            "task has no retryable items", code="TASK_NO_RETRYABLE_ITEMS",
+            details={"task_id": orig_id})
+    ttype = orig["task_type"]
+    if ttype == "acquire_plan":
+        params = orig["params"]
+        resp = _acquisition_plan(params["chains"],
+            [int(it["paper_id"]) for it in selected if it.get("paper_id")],
+            params.get("convert", False), body.idempotency_key, created_by, orig_id)
+        return tasks_service.get_task(db, resp["task_id"], include_items=True)
+    if ttype not in RETRYABLE_TASK_TYPES:
+        raise tasks_service.TaskConflict(
+            f"task_type {ttype!r} does not support retry",
+            code="TASK_RETRY_UNSUPPORTED",
+            details={"task_type": ttype})
+    if ttype == "cdp_batch":
+        pids = [int(it["paper_id"]) for it in selected
+                if it.get("paper_id") is not None]
+        if not pids:
+            raise tasks_service.TaskConflict(
+                "no paper items to retry", code="TASK_NO_RETRYABLE_ITEMS")
+        resp = _start_cdp_batch(pids, idempotency_key=body.idempotency_key,
+                                retry_of_task_id=orig_id,
+                                created_by=created_by)
+        tid = resp.get("task_id")
+        if not tid:
+            raise tasks_service.TaskInvalid(
+                "no eligible papers to retry", details=resp)
+        task = tasks_service.get_task(db, int(tid), include_items=True)
+        task["reused"] = bool(resp.get("reused"))
+        return task
+    selected_pids = [int(it["paper_id"]) for it in selected
+                     if it.get("paper_id") is not None]
+    params = dict(orig.get("params") or {})
+    if "paper_ids" in params and selected_pids:
+        wanted_pids = {int(x) for x in selected_pids}
+        params["paper_ids"] = [int(x) for x in (params.get("paper_ids") or [])
+                               if int(x) in wanted_pids]
+    new_items = []
+    for it in selected:
+        new_items.append({
+            "item_key": it["item_key"],
+            "item_type": it.get("item_type") or "item",
+            "paper_id": it.get("paper_id"),
+            "status": "queued",
+            "attempts": 0,
+            "retry_count": int(it.get("retry_count") or 0) + 1,
+            "max_attempts": int(it.get("max_attempts") or 3),
+            "idempotency_key": it.get("idempotency_key") or
+            f"{ttype}:{orig_id}:{it['item_key']}",
+        })
+    legacy_job = None
+    if ttype == "convert_md":
+        legacy_job = {
+            "kind": "batch_convert", "status": "running",
+            "detail": f"total={len(selected_pids)} done=0",
+            "state": _make_convert_state(selected_pids)}
+    elif ttype == "acquire_legacy":
+        legacy_job = {
+            "kind": "batch_acquire", "status": "running",
+            "detail": f"total={len(selected_pids)} done=0",
+            "state": {"total": len(selected_pids), "done": 0,
+                      "current": None,
+                      "items": {str(p): "queued" for p in selected_pids},
+                      "state": "running", "cancelled": False}}
+    new_task, reused = tasks_service.create_task(
+        db, task_type=ttype, params=params, items=new_items,
+        idempotency_key=body.idempotency_key, created_by=created_by,
+        retry_of_task_id=orig_id, legacy_job=legacy_job,
+        check_paper_conflict=True)
+    tid = int(new_task["id"])
+    if reused:
+        task = tasks_service.get_task(db, tid, include_items=True)
+        task["reused"] = True
+        return task
+    batch_id = new_task.get("legacy_job_id") or tid
+    manager = _task_manager()
+    if ttype == "convert_md":
+        manager.spawn(tid, _run_convert_task,
+                      args=(tid, batch_id, selected_pids, manager),
+                      name=f"convert-{batch_id}")
+    elif ttype == "acquire":
+        from . import acquire
+        chain_name = params.get("chain") or "multisource"
+        chain = acquire.get(chain_name, cfg)
+        if chain is None:
+            tasks_service.finish_task(
+                db, tid, "failed", result={"error": "chain not found"},
+                error_code="CHAIN_NOT_FOUND",
+                error_message=f"unknown acquisition chain {chain_name!r}",
+                worker_id=manager.boot_id)
+            raise tasks_service.TaskInvalid(
+                f"unknown acquisition chain {chain_name!r}")
+        from .acquire import runner as _acquire_runner
+        _acquire_runner.launch_task(
+            tid, chain, cfg, db, skip_group=SKIP_GROUP,
+            convert_hook=_convert_one if params.get("convert") else None,
+            log=lambda text: _append_batch_log(cfg, text), manager=manager)
+    elif ttype == "acquire_legacy":
+        manager.spawn(tid, _acquire_batch_run,
+                      args=(tid, batch_id, selected_pids,
+                            bool(params.get("convert")), manager),
+                      name=f"acquire-legacy-{batch_id}")
+    return tasks_service.get_task(db, int(tid), include_items=True)
+
+
+@v1_router.post("/tasks")
+def tasks_create(body: TaskCreateBody, request: Request) -> dict:
+    principal = _principal(request)
+    created_by = str(principal["client_id"])
+    ttype = (body.task_type or "").strip()
+    if ttype not in REGISTERED_TASK_TYPES:
+        raise tasks_service.TaskInvalid(
+            f"unsupported task_type {ttype!r}; registered: "
+            + ", ".join(REGISTERED_TASK_TYPES))
+    params = dict(body.params or {})
+    if body.paper_ids is not None and "paper_ids" not in params:
+        params["paper_ids"] = list(body.paper_ids)
+    ikey = body.idempotency_key or params.get("idempotency_key")
+    task_id: int | None = None
+    reused = False
+    if ttype == "convert_md":
+        pids = _task_paper_ids(params)
+        if not pids or len(pids) > 50:
+            raise tasks_service.TaskInvalid(
+                "convert_md needs 1..50 paper_ids")
+        resp = _start_convert_task_batch(pids, idempotency_key=ikey,
+                                         created_by=created_by)
+        task_id = resp.get("task_id")
+        reused = bool(resp.get("reused"))
+    elif ttype == "acquire":
+        pids = _task_paper_ids(params)
+        if not pids:
+            raise tasks_service.TaskInvalid("acquire needs paper_ids")
+        if "chains" in params:
+            if params.get("chain"):
+                raise tasks_service.TaskInvalid("请只指定 chain 或 chains")
+            resp = _acquisition_plan(params["chains"], pids,
+                                     bool(params.get("convert", False)), ikey, created_by)
+        elif params.get("chain"):
+            resp = _start_chain_batch(AcquireBatchBody(
+                paper_ids=pids, convert=bool(params.get("convert", False)),
+                chain=str(params.get("chain")), idempotency_key=ikey),
+                created_by=created_by)
+        else:
+            resp = _start_legacy_acquire_batch(
+                pids, bool(params.get("convert", False)),
+                idempotency_key=ikey, created_by=created_by)
+        task_id = resp.get("task_id")
+        reused = bool(resp.get("reused"))
+    elif ttype == "acquire_legacy":
+        pids = _task_paper_ids(params)
+        if not pids:
+            raise tasks_service.TaskInvalid("acquire_legacy needs paper_ids")
+        resp = _start_legacy_acquire_batch(
+            pids, bool(params.get("convert", False)), idempotency_key=ikey,
+            created_by=created_by)
+        task_id = resp.get("task_id")
+        reused = bool(resp.get("reused"))
+    elif ttype == "cdp_batch":
+        pids = _task_paper_ids(params)
+        if not pids:
+            raise tasks_service.TaskInvalid("cdp_batch needs paper_ids")
+        resp = _start_cdp_batch(pids, idempotency_key=ikey,
+                                created_by=created_by)
+        task_id = resp.get("task_id")
+        reused = bool(resp.get("reused"))
+        if not task_id:
+            raise tasks_service.TaskInvalid(
+                "no eligible papers for cdp_batch", details=resp)
+    elif ttype == "import_folder":
+        root = str(params.get("root") or "").strip()
+        if not root:
+            raise tasks_service.TaskInvalid("import_folder needs params.root")
+        enrich = params.get("enrich")
+        if enrich is None:
+            enrich = bool(cfg.get("import_defaults.enrich", True))
+        task, _rdict = operations_service.queue_import_folder(
+            cfg, db, _task_manager(), root, bool(enrich),
+            idempotency_key=ikey, created_by=created_by)
+        task_id = int(task["id"])
+        reused = bool(_rdict.get("reused"))
+    elif ttype == "enrich_batch":
+        lim = _task_int({"limit": params.get("limit", 10)}, "limit")
+        if lim < 1 or lim > 50:
+            raise tasks_service.TaskInvalid("enrich_batch limit must be 1..50")
+        task, _out = operations_service.run_enrich_batch(
+            cfg, db, _task_manager(), lim, idempotency_key=ikey,
+            created_by=created_by)
+        task_id = int(task["id"])
+    elif ttype == "index_rebuild":
+        task = _run_index_rebuild_sync(params, created_by=created_by)
+        task_id = int(task["id"])
+        return task
+    elif ttype == "merge":
+        keep = params.get("keep_id")
+        drop = params.get("drop_id")
+        if keep is None or drop is None:
+            raise tasks_service.TaskInvalid("merge needs keep_id and drop_id")
+        keep = _task_int({"keep_id": keep}, "keep_id")
+        drop = _task_int({"drop_id": drop}, "drop_id")
+        try:
+            task, _res = operations_service.run_merge(
+                cfg, db, _task_manager(), keep, drop,
+                idempotency_key=ikey, created_by=created_by)
+        except KeyError as e:
+            raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        task_id = int(task["id"])
+    elif ttype == "merge_undo":
+        mid = params.get("merge_log_id")
+        if mid is None:
+            raise tasks_service.TaskInvalid("merge_undo needs merge_log_id")
+        mid = _task_int({"merge_log_id": mid}, "merge_log_id")
+        try:
+            task, _res = operations_service.run_undo_merge(
+                cfg, db, _task_manager(), mid, idempotency_key=ikey,
+                created_by=created_by)
+        except KeyError as e:
+            raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        task_id = int(task["id"])
+    task = tasks_service.get_task(db, int(task_id), include_items=True)
+    task["reused"] = bool(reused)
+    return task
+
+
+@v1_router.get("/tasks/{task_id}")
+def tasks_show(task_id: int) -> dict:
+    task = tasks_service.get_task(db, int(task_id), include_items=True)
+    return task
+
+
+@v1_router.get("/tasks/{task_id}/items")
+def tasks_items(task_id: int) -> dict:
+    items = tasks_service.list_items(db, int(task_id))
+    return {"task_id": int(task_id), "items": items, "count": len(items)}
+
+
+@v1_router.get("/tasks/{task_id}/events")
+def tasks_events(task_id: int, after_id: int = 0,
+                 limit: int = Query(200, ge=1, le=1000)) -> dict:
+    events = tasks_service.list_events(db, int(task_id), after_id=after_id,
+                                       limit=limit)
+    return {"task_id": int(task_id), "events": events, "count": len(events)}
+
+
+@v1_router.get("/tasks/{task_id}/result")
+def tasks_result(task_id: int) -> dict:
+    return tasks_service.get_task_result(db, int(task_id))
+
+
+@v1_router.get("/tasks/{task_id}/artifacts")
+def tasks_artifacts(task_id: int) -> dict:
+    arts = tasks_service.list_artifacts(db, int(task_id))
+    return {"task_id": int(task_id), "artifacts": arts, "count": len(arts)}
+
+
+@v1_router.post("/tasks/{task_id}/cancel")
+def tasks_cancel(task_id: int) -> dict:
+    task = tasks_service.get_task(db, int(task_id))
+    if task["status"] in tasks_service.TERMINAL_STATUSES:
+        raise tasks_service.TaskConflict(
+            f"task {task_id} is already {task['status']}",
+            code="TASK_NOT_ACTIVE", details={"status": task["status"]})
+    res = _task_manager().request_cancel(int(task_id))
+    return {"task_id": int(task_id), "status": res.get("status"),
+            "state": res.get("state"),
+            "immediate": bool(res.get("immediate")),
+            "cancelled": bool(res.get("immediate")),
+            "cancel_requested": True}
+
+
+@v1_router.post("/tasks/{task_id}/retry")
+def tasks_retry(task_id: int, body: TaskRetryBody, request: Request) -> dict:
+    principal = _principal(request)
+    orig = tasks_service.get_task(db, int(task_id))
+    return _retry_task_impl(orig, body, str(principal["client_id"]))
+
+
+@v1_router.post("/tasks/{task_id}/cleanup")
+def tasks_cleanup(task_id: int, body: TaskCleanupBody | None = None) -> dict:
+    force = bool(body.force) if body is not None else False
+    return tasks_service.cleanup_task(db, int(task_id), cfg.root, force=force)
+
+
+# ---- AI tools API ----
+class ToolCallBody(BaseModel):
+    arguments: Any = None
+    batch: list[Any] | None = None
+    idempotency_key: str | None = None
+
+
+class ToolConfirmBody(BaseModel):
+    decision: str = "approve"
+    reason: str = ""
+
+
+class ToolExecuteBody(BaseModel):
+    execution_token: str | None = None
+    arguments: Any = None
+    batch: list[Any] | None = None
+
+
+@v1_router.get("/tools")
+def tools_list() -> dict:
+    tools = ai_tools_service.list_tools()
+    return {"tools": tools, "count": len(tools),
+            "policy": ai_tools_service.policy(cfg)}
+
+
+@v1_router.get("/tools/requests")
+def tools_requests_list(status: str | None = None, caller_id: str | None = None,
+                        limit: int = Query(100, ge=1, le=1000)) -> dict:
+    ctx = _ctx_or_503()
+    rows = ai_tools_service.list_requests(
+        ctx, status=status, caller_id=caller_id, limit=limit)
+    return {"requests": rows, "count": len(rows)}
+
+
+@v1_router.get("/tools/requests/{request_id}")
+def tools_requests_get(request_id: str) -> dict:
+    ctx = _ctx_or_503()
+    return ai_tools_service.get_request(ctx, request_id)
+
+
+@v1_router.post("/tools/requests/{request_id}/confirm")
+def tools_requests_confirm(request_id: str, body: ToolConfirmBody,
+                           request: Request) -> dict:
+    principal = _principal(request)
+    ctx = _ctx_or_503()
+    return ai_tools_service.confirm_request(
+        ctx, principal, request_id, decision=body.decision,
+        reason=body.reason,
+        ui_session_token=request.headers.get("x-lithub-ui-session"),
+        cli_tty_token=request.headers.get("x-lithub-cli-tty"))
+
+
+@v1_router.post("/tools/requests/{request_id}/execute")
+def tools_requests_execute(request_id: str, body: ToolExecuteBody,
+                           request: Request) -> dict:
+    principal = _principal(request)
+    ctx = _ctx_or_503()
+    fields = getattr(body, "model_fields_set", set()) or set()
+    arguments = body.arguments if ("arguments" in fields or "batch" in fields) else None
+    batch = body.batch if "batch" in fields else None
+    return ai_tools_service.execute_request(
+        ctx, principal, request_id, execution_token=body.execution_token,
+        arguments=arguments, batch=batch)
+
+
+@v1_router.get("/tools/{tool_name}/schema")
+def tools_schema(tool_name: str) -> dict:
+    return ai_tools_service.get_tool_schema(tool_name)
+
+
+@v1_router.post("/tools/{tool_name}/preview")
+def tools_preview(tool_name: str, body: ToolCallBody,
+                  request: Request) -> dict:
+    principal = _principal(request)
+    ctx = _ctx_or_503()
+    return ai_tools_service.preview_tool(
+        ctx, principal, tool_name, body.arguments, batch=body.batch,
+        idempotency_key=body.idempotency_key)
+
+
+@v1_router.post("/tools/{tool_name}/call")
+def tools_call(tool_name: str, body: ToolCallBody, request: Request) -> dict:
+    principal = _principal(request)
+    ctx = _ctx_or_503()
+    return ai_tools_service.call_tool(
+        ctx, principal, tool_name, body.arguments, batch=body.batch,
+        idempotency_key=body.idempotency_key)
+
+
+# ----------------------------- v1 public endpoints ------------------------
+
+@v1_router.get("/health")
+def health() -> dict:
+    """Public liveness plus identity for safe desktop attachment."""
+    import hashlib
+    from .core.bootstrap import current_context
+    ctx = current_context()
+    root_key = hashlib.sha256(
+        str(ctx.root.resolve()).casefold().encode("utf-8")).hexdigest() if ctx else ""
+    db_key = hashlib.sha256(
+        str(ctx.db_path.resolve()).casefold().encode("utf-8")).hexdigest() if ctx else ""
+    return {"status": "ok", "service": "LiteratureHub",
+            "version": PRODUCT_VERSION, "protocol": "1",
+            "boot_id": ctx.boot_id if ctx else "",
+            "root_key": root_key, "db_key": db_key}
+
+
+@v1_router.get("/version")
+def api_version() -> dict:
+    """Public version axes: product / api / schema / config / protocol."""
+    return version_info()
+
+
+# ----------------------------- client management -------------------------
+
+class ClientCreateBody(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    scopes: list[str] | None = None
+
+
+def _require_owner(request: Request) -> None:
+    principal = getattr(request.state, "principal", None)
+    if not principal or principal.get("credential_type") not in (
+            "desktop_owner", "cli_owner"):
+        raise HTTPException(403, "仅 owner 凭据可以管理客户端")
+
+
+@v1_router.post("/library/backup")
+def backup_library(request: Request, body: dict) -> dict:
+    from .maintenance import create_backup
+    _require_owner(request)
+    destination = Path(body.get("destination") or "")
+    if not destination.is_absolute() or not destination.is_dir():
+        raise HTTPException(400, "请选择已有的备份目录")
+    with db._lock:
+        return create_backup(db.path, root=cfg.root, cfg=cfg, backup_dir=destination,
+                             include_assets=True, allow_real_data=True)
+
+
+@v1_router.get("/library/external")
+def library_external(request: Request, probe: bool = True) -> dict:
+    from .services.external_links import external_assets
+    _require_owner(request)
+    return external_assets(db, cfg=cfg, root=cfg.root, probe=probe)
+
+
+def _link_ids(body):
+    ids = body.get("asset_ids")
+    if ids is not None and (not isinstance(ids, list) or any(
+            not isinstance(a, str) or not a for a in ids)):
+        raise HTTPException(400, "asset_ids 必须是文件标识列表")
+    return ids
+
+
+@v1_router.post("/library/external/check")
+def check_library_external(request: Request, body: dict) -> dict:
+    from .services.external_links import external_assets
+    _require_owner(request)
+    try:
+        return external_assets(db, cfg=cfg, root=cfg.root, probe=True, asset_ids=_link_ids(body))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@v1_router.post("/library/relocate")
+def library_relocate(request: Request, body: dict) -> dict:
+    from .services.external_links import relocate_external_assets
+    _require_owner(request)
+    old, new = body.get("old_root"), body.get("new_root")
+    if not all(isinstance(p, str) and Path(p).is_absolute() for p in (old, new)):
+        raise HTTPException(400, "请选择原目录和新目录")
+    dry = body.get("dry_run") is not False
+    if not dry and not body.get("plan_id"):
+        raise HTTPException(409, "必须先预览，再携带预览返回的 plan_id 提交。")
+    return relocate_external_assets(db, old, new, cfg=cfg, root=cfg.root,
+                                    dry_run=dry, asset_ids=_link_ids(body),
+                                    verified_only=body.get("verified_only") is True,
+                                    plan_id=body.get("plan_id"))
+
+
+@v1_router.get("/clients")
+def clients_list(request: Request) -> dict:
+    _require_owner(request)
+    from .auth import clients as clients_mod
+    rows = clients_mod.list_clients(db)
+    return {"clients": rows, "count": len(rows)}
+
+
+@v1_router.post("/clients")
+def clients_create(body: ClientCreateBody, request: Request) -> dict:
+    _require_owner(request)
+    from .auth import clients as clients_mod
+    return clients_mod.create_client(db, name=body.name, scopes=body.scopes)
+
+
+@v1_router.post("/clients/{client_id}/revoke")
+def clients_revoke(client_id: str, request: Request) -> dict:
+    _require_owner(request)
+    from .auth import clients as clients_mod
+    try:
+        return clients_mod.revoke_client(db, client_id)
+    except KeyError:
+        raise HTTPException(404, f"client {client_id} not found")
+
+
+@v1_router.post("/clients/{client_id}/rotate")
+def clients_rotate(client_id: str, request: Request) -> dict:
+    _require_owner(request)
+    from .auth import clients as clients_mod
+    try:
+        return clients_mod.rotate_client(db, client_id)
+    except KeyError:
+        raise HTTPException(404, f"client {client_id} not found")
+
+
+def _lifespan_allows_real_library_write() -> bool:
+    """Never let a TestClient / pytest process write the protected real library.
+
+    Standalone uvicorn (the user's own server) may bootstrap the real root;
+    test clients and pytest runs must have an explicit temporary AppContext
+    (or a temporary root) instead.
+    """
+    import os as _os
+    import sys as _sys
+    if _os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    if "pytest" in _sys.modules:
+        return False
+    if "starlette.testclient" in _sys.modules or "fastapi.testclient" in _sys.modules:
+        return False
+    return True
+
+
+@asynccontextmanager
+async def _lifespan(application: FastAPI):
+    """Start/stop the single AppContext when uvicorn runs the app directly.
+
+    If an AppContext is already active (desktop entry point / test fixture),
+    it is reused and NOT owned here: the creator keeps the write lease and
+    closes it.  Standalone uvicorn bootstraps write mode, and on shutdown
+    cancels batches, closes the database and releases the OS write lock.
+    """
+    ctx = core_bootstrap.current_context()
+    owns = ctx is None or ctx.closed
+    if owns:
+        ctx = core_bootstrap.bootstrap(
+            mode="write", command="uvicorn",
+            allow_real_data=_lifespan_allows_real_library_write())
+    application.state.context = ctx
+    try:
+        yield
+    finally:
+        if owns:
+            try:
+                ctx.task_manager.cancel_all()
+                wait_all_batches(10)
+            except Exception:
+                pass
+            ctx.close()
+
+
+def create_app() -> FastAPI:
+    _sync_from_current_context()
+    try:
+        from .logging_utils import install_log_redaction
+        install_log_redaction()
+    except Exception:
+        pass
+    application = FastAPI(title="LiteratureHub", version=PRODUCT_VERSION,
+                          description="Local literature management API (v1)",
+                          lifespan=_lifespan)
+    application.add_middleware(ApiGuardMiddleware)
+    api_errors.register_error_handlers(application)
+    application.include_router(v1_router, prefix="/api/v1")
+    application.include_router(v1_router, prefix="/api",
+                               include_in_schema=False)
+    application.add_api_route("/proxy.pac", proxy_pac, methods=["GET"],
+                              include_in_schema=False)
+    return application
+
+
+app = create_app()

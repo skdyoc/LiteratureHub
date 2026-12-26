@@ -22,10 +22,14 @@ _LP_PREFIX = "\\\\?\\"
 
 
 def longpath(p: Path | str) -> Path:
-    """Return a \\\\?\\-prefixed path for Windows (bypasses MAX_PATH)."""
+    """Return a \\\\?\\-prefixed path for Windows (bypasses MAX_PATH).
+
+    UNC paths use ``\\\\?\\UNC\\server\\share`` (naively prepending ``\\\\?\\``
+    to ``\\\\server\\share`` is invalid)."""
+    from . import pathnorm
     s = str(p)
-    if os.name == "nt" and not s.startswith(_LP_PREFIX):
-        return Path(_LP_PREFIX + s)
+    if os.name == "nt":
+        return Path(pathnorm.add_long_prefix(s))
     return Path(s)
 
 
@@ -33,9 +37,14 @@ def storage_path(p: Path | str) -> Path:
     """Strip the \\\\?\\ prefix when the plain path is safely under MAX_PATH,
     so ordinary rows keep clean paths; keep the prefix only for long paths."""
     s = str(p)
-    if s.startswith(_LP_PREFIX) and len(s) - 4 < 240:
-        return Path(s[4:])
+    if s.startswith("\\\\?\\") and len(s) - 4 < 240:
+        return Path(strip_long_path(s))
     return Path(s)
+
+
+def strip_long_path(s: str) -> str:
+    from . import pathnorm
+    return pathnorm.strip_long_prefix(s)
 
 _UUID_SUFFIX = re.compile(r"-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
                           r"[0-9a-f]{4}-[0-9a-f]{12}$", re.I)

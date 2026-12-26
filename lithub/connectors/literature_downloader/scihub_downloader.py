@@ -53,7 +53,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from bs4 import BeautifulSoup
 from lxml import html as lxml_html
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 #: vpn_detector 导不进来(PyYAML / psutil 没装)时 VPNDetector 为 None,这里留下原因,
 #: 用到自动检测 / 启动 VPN 时如实报出来(集成版的容错,独立版是直接导入)
@@ -102,11 +102,11 @@ class SciHubDownloader:
     ```
     """
 
-    # SciHub 镜像列表（2026-12 实测重排）
-    # sci-hub.ren 直连可用（embed 直链 sci.bban.top）；sci-hub.tw 已下线（HTTP 410）已删除；
-    # ru/.su/wf/do 可达但对无 cookie 流量返回 ALTCHA 反爬验证页；se/st/mksa/ms 需代理。
+    # 与独立版同步。可用性取决于具体文章和网络环境。
+    CHECK_DOI = "10.1038/44565"
     SCIHUB_MIRRORS = [
-        "https://sci-hub.ren",       # ✅ 实测直连可用（推荐）
+        "https://sci-hub.ren",
+        "https://sci-hub.ee",
         "https://sci-hub.ru",        # 可达但常为反爬验证页
         "https://sci-hub.su",        # 可达但常为反爬验证页
         "https://sci-hub.wf",        # 可达，DOI 页常为验证页
@@ -238,7 +238,14 @@ class SciHubDownloader:
         if trust_env is not None:
             self.session.trust_env = trust_env      # 不传 = 独立版行为,不动 requests 的默认值
         self._update_session_proxy()
+        # 保留独立版常量，但仅协商本机 HTTP 栈能解码的格式。
+        # 缺少 Brotli 时声明 br 会使 HTTP 200 的正文仍是压缩字节。
         self.session.headers.update(self.BROWSER_HEADERS)
+        self.session.headers["Accept-Encoding"] = requests.utils.default_headers()["Accept-Encoding"]
+        self.verification_hosts = set()
+        self.skip_verification = False
+        self._blocked_for_batch = set()
+        self.skipped_verification_hosts = set()
 
         # 运行时镜像顺序（成功镜像动态置顶，独立版新增）
         self._mirror_order = list(mirrors) if mirrors else list(self.SCIHUB_MIRRORS)
@@ -363,16 +370,24 @@ class SciHubDownloader:
             try:
                 start = time.time()
                 resp = requests.get(
-                    mirror,
+                    f"{mirror}/{cls.CHECK_DOI}",
                     timeout=timeout,
                     headers={"User-Agent": cls.BROWSER_HEADERS['User-Agent']},
                     proxies=proxies,
                 )
                 latency_ms = round((time.time() - start) * 1000)
-                if resp.status_code == 200:
+                if resp.status_code == 200 and b"%PDF" in resp.content[:1024]:
                     return {"mirror": mirror, "ok": True,
-                            "latency_ms": latency_ms, "detail": "HTTP 200"}
+                            "latency_ms": latency_ms, "detail": "直接返回 PDF"}
+                if cls._verification_page(resp.text):
+                    return {"mirror": mirror, "ok": False, "latency_ms": None,
+                            "detail": f"需要人机验证（HTTP {resp.status_code}）"}
+                if resp.status_code == 200 and cls._parse_pdf_url(resp.text, mirror):
+                    return {"mirror": mirror, "ok": True,
+                            "latency_ms": latency_ms, "detail": "可提取 PDF 链接"}
                 detail = f"HTTP {resp.status_code}"
+                if resp.status_code == 200:
+                    detail += "，没有找到 PDF 链接"
                 if resp.status_code == 410:
                     detail += "（镜像已永久下线）"
                 return {"mirror": mirror, "ok": False,
@@ -416,6 +431,8 @@ class SciHubDownloader:
             下载结果
         """
         self.stats["total"] += 1
+        self.verification_hosts.clear()
+        self.skipped_verification_hosts.clear()
         self.logger.info(f"开始下载: {doi}")
 
         # 确定输出目录
@@ -485,6 +502,9 @@ class SciHubDownloader:
 
             # 尝试所有镜像站（按运行时顺序）
             for mirror in mirrors:
+                if self.skip_verification and urlsplit(mirror).hostname in self._blocked_for_batch:
+                    self.skipped_verification_hosts.add(urlsplit(mirror).hostname)
+                    continue
                 try:
                     result = self._download_from_mirror(doi, mirror, output_path)
 
@@ -528,6 +548,8 @@ class SciHubDownloader:
 
         # 所有重试都失败(括号里是集成版附上的「最后卡在哪」,便于排障)
         error_msg = f"所有 SciHub 镜像都无法下载（已重试 {rounds} 次）"
+        if self.verification_hosts:
+            error_msg += "；部分镜像要求人机验证：" + ", ".join(sorted(self.verification_hosts))
         if last_error:
             error_msg += f"；最后: {last_error}"
 
@@ -560,6 +582,11 @@ class SciHubDownloader:
                 raise MirrorUnreachable(f"连不上 ({type(e).__name__})") from e
             raise
 
+        if b"%PDF" not in response.content[:1024] and self._verification_page(response.text):
+            self.verification_hosts.add(urlsplit(mirror_url).hostname or "unknown")
+            if self.skip_verification:
+                self._blocked_for_batch.update(self.verification_hosts)
+            raise RuntimeError("需要人机验证")
         if response.status_code != 200:
             if self.mirror_cooldown and response.status_code != 404:
                 # 403/429/5xx:按「连不上」计;404 说不清是没有这篇还是镜像坏了,按普通失败
@@ -631,7 +658,19 @@ class SciHubDownloader:
             source="scihub"
         )
 
+    @staticmethod
+    def _verification_page(html: str) -> bool:
+        body = html[:50000].lower()
+        return any(mark in body for mark in (
+            "please complete the check to continue", "verification - sci-hub",
+            "are you a robot?", "are you are robot?", "checking your browser",
+            "<title>just a moment", "<altcha-widget", "cf-chl-"))
+
     def _extract_pdf_url(self, html: str, base_url: str) -> Optional[str]:
+        return self._parse_pdf_url(html, base_url)
+
+    @staticmethod
+    def _parse_pdf_url(html: str, base_url: str) -> Optional[str]:
         """从 HTML 页面提取 PDF 链接
 
         使用多种方法按优先级提取：
@@ -651,7 +690,6 @@ class SciHubDownloader:
             pdf_url = meta_tag['content']
             if not pdf_url.startswith('http'):
                 pdf_url = urljoin(base_url, pdf_url)
-            self.logger.debug(f"使用 meta 标签找到 PDF 链接（新格式）")
             return pdf_url
 
         # ========== 方法2: /storage/ 路径（2024+ 新格式）==========
@@ -662,7 +700,6 @@ class SciHubDownloader:
             pdf_url = storage_match.group(1)
             if not pdf_url.startswith('http'):
                 pdf_url = urljoin(base_url, pdf_url)
-            self.logger.debug(f"使用 /storage/ 路径找到 PDF 链接（新格式）")
             return pdf_url
 
         # ========== 方法3: JavaScript fetch 模式（2024+ 新格式）==========
@@ -673,7 +710,6 @@ class SciHubDownloader:
             pdf_url = fetch_match.group(1)
             if not pdf_url.startswith('http'):
                 pdf_url = urljoin(base_url, pdf_url)
-            self.logger.debug(f"使用 fetch 模式找到 PDF 链接（新格式）")
             return pdf_url
 
         # ========== 方法4: lxml + XPath 解析（传统格式）==========
@@ -686,28 +722,19 @@ class SciHubDownloader:
                 if pdf_url:
                     if not pdf_url.startswith('http'):
                         pdf_url = urljoin(base_url, pdf_url)
-                    self.logger.debug(f"使用 lxml 解析找到 PDF 链接（传统格式）")
                     return pdf_url
         except Exception as e:
             self.logger.debug(f"lxml 解析失败: {e}")
 
-        # ========== 方法5: BeautifulSoup 查找 embed 标签（旧格式）==========
-        embed = soup.find('embed')
-        if embed and embed.get('src'):
-            pdf_url = embed['src']
-            if not pdf_url.startswith('http'):
-                pdf_url = urljoin(base_url, pdf_url)
-            self.logger.debug(f"使用 embed 标签找到 PDF 链接（旧格式）")
-            return pdf_url
-
-        # ========== 方法6: BeautifulSoup 查找 iframe 标签（旧格式）==========
-        iframe = soup.find('iframe')
-        if iframe and iframe.get('src'):
-            pdf_url = iframe['src']
-            if not pdf_url.startswith('http'):
-                pdf_url = urljoin(base_url, pdf_url)
-            self.logger.debug(f"使用 iframe 标签找到 PDF 链接（旧格式）")
-            return pdf_url
+        # 方法 5/6：广告和域名停放页也有 iframe，不能将任意 src 当成 PDF。
+        for tag in soup.select("embed[src], iframe[src]"):
+            address = urljoin(base_url, tag["src"])
+            parsed = urlsplit(address)
+            if parsed.scheme in ("http", "https") and (
+                    parsed.path.lower().endswith(".pdf") or
+                    tag.get("type", "").lower() == "application/pdf" or
+                    parsed.path.startswith(("/storage/", "/download/"))):
+                return address
 
         # ========== 方法7: 正则表达式匹配（最后备选）==========
         patterns = [
@@ -722,7 +749,6 @@ class SciHubDownloader:
                 pdf_url = match.group(1)
                 if not pdf_url.startswith('http'):
                     pdf_url = urljoin(base_url, pdf_url)
-                self.logger.debug(f"使用正则表达式找到 PDF 链接")
                 return pdf_url
 
         return None

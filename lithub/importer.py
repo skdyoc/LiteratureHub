@@ -89,9 +89,10 @@ class ImportReport:
     duplicates: dict = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     scan_stats: dict = field(default_factory=dict)
+    cancelled: bool = False
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "root": self.root,
             "scanned_at": self.scanned_at,
             "papers": [vars(p) | {"fields_set": p.fields_set, "enrich": p.enrich}
@@ -99,7 +100,11 @@ class ImportReport:
             "duplicates": self.duplicates,
             "errors": self.errors,
             "scan_stats": self.scan_stats,
+            "cancelled": self.cancelled,
         }
+        if hasattr(self, "managed"):
+            data["managed"] = self.managed
+        return data
 
 
 def finalize_mineru_result(zip_path: Path, paper_id: int, db: Database,
@@ -111,6 +116,39 @@ def finalize_mineru_result(zip_path: Path, paper_id: int, db: Database,
     files table (full.md + images) and md_status flips to 'available'. The
     original ZIP is kept for traceability.
     """
+    if getattr(db, "is_v2", False):
+        # 2.0: Markdown reconversion is an AssetStore content operation; old
+        # files stay untouched and new content uses {asset_id}.md + images/.
+        from .asset_store import AssetStore, state_aware_call
+        root = (managed_root.parent.parent
+                if managed_root.name.lower() == "library"
+                else managed_root.parent)
+        store = AssetStore(None, db, root=root)
+        zip_sha = sha256_of(zip_path)
+        with tempfile.TemporaryDirectory() as td:
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(td)
+            tdp = Path(td)
+            md_files = sorted(tdp.rglob("full.md")) or sorted(tdp.rglob("*.md"))
+            if not md_files:
+                raise FileNotFoundError(f"no markdown found inside {zip_path}")
+            src_md = md_files[0]
+            md_text = src_md.read_text(encoding="utf-8", errors="replace")
+            img_dir = src_md.parent / "images"
+            imgs = {f"images/{p.name}": p
+                    for p in (sorted(img_dir.glob("*"))
+                              if img_dir.is_dir() else []) if p.is_file()}
+            res = state_aware_call(
+                db, paper_id, "md", f"finalize-mineru:{paper_id}:{zip_sha}",
+                lambda ik: store.md_reconvert(
+                    paper_id=paper_id, md_text=md_text, images=imgs,
+                    source="mineru", idempotency_key=ik,
+                    caller_id="importer-finalize"))
+        md_path = Path(str(res.get("origin_path") or res["path"]))
+        return {"md_path": str(md_path), "images": int(res.get("images") or 0),
+                "managed_dir": str(md_path.parent),
+                "asset_id": res.get("md_asset_id"),
+                "link_id": res.get("link_id")}
     target = managed_root / folder_key.replace("..", "__")
     target.mkdir(parents=True, exist_ok=True)
     landed: list[Path] = []
@@ -143,6 +181,37 @@ def finalize_mineru_result(zip_path: Path, paper_id: int, db: Database,
     return {"md_path": str(target / "full.md"),
             "images": len(landed) - 1,
             "managed_dir": str(target)}
+
+
+def _record_scanned_file(db: Database, paper_id: int, kind: str, path: Path,
+                         rel: str, sha: str, size: int,
+                         mtime: str) -> bool:
+    """Index one scanned file (True = new DB row in this call).
+
+    Schema v2 goes through AssetStore's external-scan entry point, which
+    records the original path in asset_origins and never moves the file.  A
+    repeated scan of unchanged content creates no new asset/row.
+    """
+    if not getattr(db, "is_v2", False):
+        return db.upsert_file(paper_id, kind, path, rel, sha, size, mtime)
+    from .asset_store import AssetStore, state_aware_call
+    store = AssetStore(None, db, root=None)
+    key = f"import-scan:{paper_id}:{kind}:{rel}:{sha}:{size}"
+    try:
+        had = bool(db._conn.execute(
+            "SELECT 1 FROM paper_assets pa JOIN assets a ON a.asset_id=pa.asset_id "
+            "WHERE pa.paper_id=? AND pa.status<>'superseded' AND a.kind=? "
+            "AND pa.rel_path=? AND a.sha256=? LIMIT 1",
+            (paper_id, kind, rel, sha)).fetchone())
+    except Exception:
+        had = False
+    res = state_aware_call(
+        db, paper_id, kind, key,
+        lambda ik: store.observe_file(
+            paper_id=paper_id, path=path, kind=kind, rel_path=rel,
+            sha256=sha, size=size, mtime=mtime, source="importer",
+            refresh_status=False, idempotency_key=ik, caller_id="importer"))
+    return bool(res.get("created")) and not had
 
 
 def _apply_local(db: Database, paper_id: int, source_name: str,
@@ -195,7 +264,8 @@ def find_paper_dirs(root: Path) -> list[Path]:
 
 def import_root(root: Path, db: Database, enrich: bool = True,
                 crossref_mailto: str | None = None,
-                openalex_mailto: str | None = None) -> ImportReport:
+                openalex_mailto: str | None = None, *,
+                should_cancel=None) -> ImportReport:
     # abspath (NOT resolve()): keep mapped-drive letters like F:\ as-is.
     # Path.resolve() would rewrite them to UNC (\\server\share\...) which
     # breaks path_map matching when the package moves between machines.
@@ -204,6 +274,10 @@ def import_root(root: Path, db: Database, enrich: bool = True,
                           scanned_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
     groups, pdf_cands, scan_stats = scanner.walk_candidates(root)
+    if should_cancel is not None and should_cancel():
+        report.cancelled = True
+        report.scan_stats = scan_stats
+        return report
     plans = scanner.link(pdf_cands, groups)
     report.scan_stats = {**scan_stats,
                          "groups": len(groups), "pdf_candidates": len(pdf_cands),
@@ -212,6 +286,9 @@ def import_root(root: Path, db: Database, enrich: bool = True,
 
     total_files = 0
     for plan in plans:
+        if should_cancel is not None and should_cancel():
+            report.cancelled = True
+            break
         try:
             res = _import_plan(plan, root, db, enrich, crossref_mailto, openalex_mailto)
             report.papers.append(res)
@@ -308,10 +385,11 @@ def _import_plan(plan: scanner.PaperPlan, root: Path, db: Database, enrich: bool
         f = plan.pdf.path
         stat = f.stat()
         res.files_seen += 1
-        if db.upsert_file(paper_id, "pdf", scanner.storage_path(f), f.name,
-                          sha256_of(f), stat.st_size,
-                          datetime.fromtimestamp(stat.st_mtime, timezone.utc)
-                          .isoformat(timespec="seconds")):
+        if _record_scanned_file(
+                db, paper_id, "pdf", scanner.storage_path(f), f.name,
+                sha256_of(f), stat.st_size,
+                datetime.fromtimestamp(stat.st_mtime, timezone.utc)
+                .isoformat(timespec="seconds")):
             res.files_new += 1
 
     # ---- files from the group (whole subtree belongs to the paper) --------
@@ -323,10 +401,11 @@ def _import_plan(plan: scanner.PaperPlan, root: Path, db: Database, enrich: bool
             kind = _kind_for(rel, f.name)
             stat = f.stat()
             res.files_seen += 1
-            if db.upsert_file(paper_id, kind, scanner.storage_path(f),
-                              rel.as_posix(), sha256_of(f), stat.st_size,
-                              datetime.fromtimestamp(stat.st_mtime, timezone.utc)
-                              .isoformat(timespec="seconds")):
+            if _record_scanned_file(
+                    db, paper_id, kind, scanner.storage_path(f),
+                    rel.as_posix(), sha256_of(f), stat.st_size,
+                    datetime.fromtimestamp(stat.st_mtime, timezone.utc)
+                    .isoformat(timespec="seconds")):
                 res.files_new += 1
             if plan.group.full_md and f == plan.group.full_md:
                 md_text = f.read_text(encoding="utf-8", errors="replace")
@@ -375,7 +454,12 @@ def _import_plan(plan: scanner.PaperPlan, root: Path, db: Database, enrich: bool
                                               crossref_mailto=crossref_mailto,
                                               openalex_mailto=openalex_mailto))
 
-    db.reindex_fts(paper_id, md_body=(md_text or "")[:FTS_MD_LIMIT])
+    if getattr(db, "is_v2", False):
+        # Metadata-only refresh: the body was rebuilt by AssetStore when the
+        # Markdown file was observed (or stays as the prior generation).
+        db.reindex_metadata(paper_id)
+    else:
+        db.reindex_fts(paper_id, md_body=md_text[:FTS_MD_LIMIT] if md_text is not None else None)
     # (phase-7 auto-copy moved to the API layer — importer stays pure;
     #  see main.py run_import / import_pdf which use the correct cfg)
     return res

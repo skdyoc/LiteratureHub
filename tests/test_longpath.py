@@ -72,46 +72,38 @@ def test_storage_path_strips_only_safe_lengths():
     assert str(scanner.storage_path(short_p)) == "C:\\normal\\file.txt"
 
 
-def test_landing_long_title_images_dir(client, tmp_path):
-    """Paper #215 regression: `{title}.md` fit under the old 250-char
-    threshold but `{title}_images` did not, and Windows gives WinError 206
-    from 248 chars up on mkdir - so the whole conversion died AFTER MinerU
-    had done the work. The image dir must be long-pathed like the .md.
-
-    Measured on this tree: files still open at 259 chars, mkdir fails at 248.
-    """
+def test_landing_long_root_images_dir(client, tmp_path):
+    """2.0 asset layout under a long data root: {asset_id}.md and
+    {asset_id}_images/ must use the existing \\\\?\\ long-path rules so mkdir
+    and file writes beyond the 248/260 cliffs still work."""
     import lithub.main as m
     from lithub import managed_v2 as mv2
+    from lithub import pathnorm
 
-    mroot = mv2.mineru_root(m.cfg)
-    # pad the title so "{title}_images" crosses the 248-char mkdir cliff
-    pad = 248 - len(str(mroot)) - len("_images")
-    title = "Climate Box Experimental Study of Probe Number " + "V" * max(0, pad)
-    assert len(title) <= mv2._MAX_FILENAME, "title must survive sanitizing"
-    if len(str(mroot / (title + "_images"))) < 248:
-        pytest.skip(f"tmp path too short to reach the mkdir cliff: {mroot}")
-
-    files = {"files": ("2023_long_title.pdf", b"%PDF-1.4 fake-" + b"y" * 64,
-                       "application/pdf")}
-    pid = client.post("/api/import/pdf?enrich=false", files=files).json()[
-        "results"][0]["paper_id"]
-    client.patch(f"/api/papers/{pid}", json={"title": title})
-
-    src = tmp_path / "full.md"
-    src.write_text("# long title landing\n\nbody", encoding="utf-8")
-    idir = tmp_path / "images"
-    idir.mkdir(exist_ok=True)
-    imgs = []
-    for i in range(2):
-        f = idir / f"fig{i}.jpg"
-        f.write_bytes(b"\xff\xd8jpg")
-        imgs.append(f)
-
-    landed = mv2.land_mineru_artifacts(m.cfg, m.db, pid, src, imgs)
-    md, image_dir = landed["md_path"], landed["image_dir"]
-    assert Path(str(md)).is_file() and landed["images"] == 2
-    assert image_dir is not None and Path(str(image_dir)).is_dir()
-    assert len(list(Path(str(image_dir)).glob("*"))) == 2
-    # the image dir is the part that used to blow up - it must be wrapped
-    assert str(image_dir).startswith("\\\\?\\") or len(str(image_dir)) < 248
-    assert str(md).startswith("\\\\?\\")
+    # Build a data root long enough that root/data/mineru/{asset}_images > 248
+    deep = (tmp_path / ("LongRoot_" + "R" * 60) / ("Nested_" + "N" * 60))
+    lp_deep = Path(pathnorm.add_long_prefix(str(deep)))
+    lp_deep.mkdir(parents=True, exist_ok=True)
+    assert len(str(deep)) > 180
+    old_root = m.cfg.root
+    m.cfg.root = deep
+    try:
+        pid, _ = m.db.upsert_paper("long/asset/paper", import_root="test")
+        src = tmp_path / "full.md"
+        src.write_text("# long root landing\n\nbody", encoding="utf-8")
+        idir = tmp_path / "images"
+        idir.mkdir(exist_ok=True)
+        imgs = []
+        for i in range(2):
+            f = idir / f"fig{i}.jpg"
+            f.write_bytes(b"\xff\xd8jpg" + bytes([i]))
+            imgs.append(f)
+        landed = mv2.land_mineru_artifacts(m.cfg, m.db, pid, src, imgs)
+        md, image_dir = landed["md_path"], landed["image_dir"]
+        assert str(md).startswith("\\\\?\\") and len(str(md)) > 240
+        assert Path(str(md)).is_file() and landed["images"] == 2
+        assert image_dir is not None and str(image_dir).startswith("\\\\?\\")
+        assert Path(str(image_dir)).is_dir()
+        assert len(list(Path(str(image_dir)).glob("*"))) == 2
+    finally:
+        m.cfg.root = old_root

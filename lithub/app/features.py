@@ -1,8 +1,8 @@
-"""功能登记表:页面上每一个功能在 app 里对应的实现。
+"""app 功能登记表:界面上每一个功能在 app 里的实现。
 
-这是防漏搬的护栏之一(``tests/test_app_parity.py``):每一项的值是「模块:对象」的点分路径,
-测试逐项解析,解析不到就算这项功能被弄丢了。登记的是**实现**(函数 / 类 / 方法),不是承诺。
-新增功能时在页面和 app 里各加一份,然后在这里登记一行。
+``tests/test_app_parity.py`` 逐项解析这里登记的「模块:对象」点分路径,解析不到就算这项
+功能被弄丢了。登记的是**实现**(函数 / 类 / 方法),不是承诺。新增功能时在 app 里实现,
+然后在这里登记一行。
 """
 from __future__ import annotations
 
@@ -98,7 +98,6 @@ FEATURES = {
     "CDP 面板:结束整批": "lithub.app.ui.cdp_panel:CdpPanel.stop_batch",
     "CDP 面板:收起成悬浮按钮 / 需确认时提到前面": "lithub.app.ui.cdp_panel:CdpPanel.collapse",
     "CDP 面板:出错时不关": "lithub.app.ui.cdp_panel:CdpPanel.mark_error",
-    "旧版提示(请重启 app)": "lithub.app.ui.main_window:MainWindow.show_stale_banner",
     "老后端退路(OA 优先、失败转 CDP)": "lithub.app.ui.acquire:AcquireController._legacy_acquire",
     "完成汇总(未获取的连同原因)": "lithub.app.logic.chains:acquire_summary",
     # ---- 设置窗口 ----
@@ -116,5 +115,4 @@ FEATURES = {
     "错误文案(网络不可达 / 422 / 501)": "lithub.app.api:friendly_error",
     "链路选择记忆(localStorage → data/app-ui.ini)": "lithub.app.ui.store:file_store",
     "关窗口:有任务先问,确认后停后台服务": "lithub.app.ui.main_window:MainWindow.closeEvent",
-    "界面用 app 还是浏览器页面(开关)": "lithub.desktop:_ui_choice",
 }

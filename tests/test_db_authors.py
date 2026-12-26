@@ -1,10 +1,11 @@
 """Author-list provenance: extending is allowed, conflicting is not."""
 import json
+from conftest import open_test_db
 
 
 def _make_db(tmp_path):
     from lithub.db import Database
-    db = Database(tmp_path / "t.db")
+    db = open_test_db(tmp_path / "t.db")
     pid, _new = db.upsert_paper("P001")
     return db, pid
 

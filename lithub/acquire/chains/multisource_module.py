@@ -17,7 +17,8 @@ from pathlib import Path
 
 from ..base import DOWNLOADED, NO_OA_VERSION, AcquireChain
 from ...settings import value as _value
-from .multisource import (EMAIL, ENV_PROXY, PROXY_URL, PROXY_YAML, RETRIES, SCIHUB,
+from .multisource import (PRIVATE_VPN, SKIP_VERIFICATION, VPN_START_TIMEOUT,
+                          EMAIL, ENV_PROXY, PROXY_URL, PROXY_YAML, RETRIES, SCIHUB,
                           UNPAYWALL, VPN_AUTOSTART, VPN_DETECT, _deps_ok, _proxy_entry,
                           _resolve, _safe_name, _trust, _vpn_deps_ok, email_for)
 
@@ -32,7 +33,8 @@ class Chain(AcquireChain):
     ORDER = 15                # 排在「多源下载」之后
 
     SWITCHES = (UNPAYWALL, EMAIL, SCIHUB, RETRIES,
-                ENV_PROXY, VPN_DETECT, VPN_AUTOSTART, PROXY_URL, PROXY_YAML)
+                ENV_PROXY, VPN_DETECT, VPN_AUTOSTART, PROXY_URL, PROXY_YAML,
+                PRIVATE_VPN, VPN_START_TIMEOUT, SKIP_VERIFICATION)
 
     def configured(self, cfg) -> tuple[bool, str]:
         o = lambda name: _value(cfg, self.switch(name))   # noqa: E731
@@ -40,7 +42,7 @@ class Chain(AcquireChain):
             return False, ("原模块 MultiSourceDownloader 要求 Unpaywall 邮箱:"
                            "在「设置 → 多源下载 · 来源」里填,或设环境变量 UNPAYWALL_EMAIL")
         notes = []
-        has_proxy = bool(o("proxy_url") or o("proxy_yaml"))
+        has_proxy = bool(o("private_vpn") or o("proxy_url") or o("proxy_yaml"))
         if o("scihub"):
             if not _deps_ok():
                 return False, ("缺少依赖 beautifulsoup4 / lxml(Sci-Hub 页面解析用):"
@@ -75,9 +77,9 @@ class Chain(AcquireChain):
             pm = None
             yaml_path = (o("proxy_yaml") or "").strip()
             url = (o("proxy_url") or "").strip()
-            if yaml_path:
-                pm = ProxyManager.from_yaml(str(_resolve(ctx.cfg, yaml_path)))
-                pm.trust_env = trust
+            if o("private_vpn") or yaml_path:
+                from ..private_proxy import manager
+                pm = manager(ctx, ctx.slot(self.NAME), _resolve(ctx.cfg, yaml_path), trust)
             elif url:
                 pm = ProxyManager(default_proxies=[_proxy_entry(url)], trust_env=trust)
             elif o("vpn_detect"):
@@ -101,27 +103,36 @@ class Chain(AcquireChain):
             raise NotConfigured(self.NAME, str(e)) from e
 
         slot = ctx.slot(self.NAME)
-        # 原模块把文件下载到它的 output_dir;这里给一个本批次专用的短目录,
+        # 原模块把文件下载到它的 output_dir;这里给一个本批次专用的短目录
+        # (2.0-b2: inside the task's own temp root when the framework provides one),
         # 取到之后由 fetch() 挪进这一篇的工作目录(过闸要求文件在那里)
-        slot["dir"] = Path(ctx.cfg.root) / "data" / "downloads" / f"{_DIR_PREFIX}{ctx.batch_id}"
+        base = (Path(ctx.temp_root) if getattr(ctx, "temp_root", None)
+                else Path(ctx.cfg.root) / "data" / "downloads")
+        slot["dir"] = base / f"{_DIR_PREFIX}{ctx.batch_id}"
         dl = MultiSourceDownloader(
             email=email_for(ctx.cfg), proxy_manager=pm, output_dir=str(slot["dir"]),
             prefer_unpaywall=bool(o("unpaywall")))
-        if trust is False:
-            # 原模块的 Unpaywall 客户端用 requests 的默认设置(读环境代理);
-            # 用户关掉「沿用环境代理」时,把它建好的会话改成不读
-            dl.unpaywall.session.trust_env = False
+        from ..download_session import DownloadSession, configure_scihub
+        dl.unpaywall.session = DownloadSession(dl.unpaywall.session, trust)
+        if dl.scihub is not None:
+            if "owned_mihomo" in slot:
+                dl.scihub.require_proxy = True
+            configure_scihub(dl.scihub, trust)
+            dl.scihub.skip_verification = bool(o("skip_verification"))
         slot["dl"] = dl
         slot["note"] = note
 
     def close_batch(self, ctx) -> None:
         slot = ctx.slot(self.NAME)
+        from ..private_proxy import close
+        close(slot)
         d = slot.get("dir")
         if d is not None:
-            # 只清本链路自己建的那个批次目录(名字带前缀、且确实在 data/downloads 下)
-            root = (Path(ctx.cfg.root) / "data" / "downloads").resolve()
+            # 只清本链路自己建的那个批次目录(名字带前缀、且确实在任务临时根/下载目录下)
+            base = (Path(ctx.temp_root) if getattr(ctx, "temp_root", None)
+                    else Path(ctx.cfg.root) / "data" / "downloads").resolve()
             try:
-                if d.resolve().parent == root and d.name.startswith(_DIR_PREFIX):
+                if d.resolve().parent == base and d.name.startswith(_DIR_PREFIX):
                     shutil.rmtree(d, ignore_errors=True)
             except OSError:
                 pass
@@ -143,11 +154,13 @@ class Chain(AcquireChain):
         if use_unpaywall:
             ctx.db.record_api_call("unpaywall", pid, "query")
         if try_scihub:
-            ctx.db.record_api_call("scihub", pid, "download")
+            dl.scihub.session.begin(lambda detail: ctx.report(pid, f"fetching: {detail}"))
         # 原模块把「同名文件已存在」当作缓存命中;这一篇既然还缺 PDF,清掉免得充数
         target.unlink(missing_ok=True)
         result = dl.download(doi, filename=target.name, try_scihub=try_scihub,
                              max_retries=int(ctx.option("scihub_max_retries")))
+        if try_scihub and (dl.scihub.session.attempts or result.source.value == "scihub"):
+            ctx.db.record_api_call("scihub", pid, "download")
         if result.success and result.pdf_path:
             src = Path(result.pdf_path)
             if src.resolve() != target.resolve():
@@ -161,6 +174,12 @@ class Chain(AcquireChain):
         if not ctx.option("scihub"):
             parts.append("Sci-Hub 已关闭(可在「设置 → 多源下载」里打开)")
         elif try_scihub:
+            if dl.scihub.verification_hosts:
+                return {"status": "verification_required", "reason":
+                        "Sci-Hub 部分镜像要求人机验证：" + ", ".join(sorted(dl.scihub.verification_hosts))}
+            failure = dl.scihub.session.connection_failure()
+            if failure:
+                return {"status": "site_unreachable", "reason": failure}
             parts.append("Sci-Hub 未取到")
         else:
             parts.append("Sci-Hub 未启用(原模块只在给了代理时才用 Sci-Hub)")

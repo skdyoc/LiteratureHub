@@ -7,19 +7,19 @@ data/
 secrets/*
 !secrets/README.md
 
-# ---- 本机配置(绝不提交)--------------------------------------------------
-# config.example.json 是模板,config.local.json 是你自己的
-config/config.local.json
-config/config.local.json.bak-*
+# ---- 本机配置与凭据(绝不提交)--------------------------------------------
+# config.example.json / secrets.example 是模板,其余本机配置与备份都不入库
+config/*.local.json
+config/local.json
+config/*.local.json.bak-*
 config/*.bak-*
+.env
+.env.*
+*.bak
+*.bak-*
 
 # ---- 代理内核与订阅(二进制 + 个人订阅,不提交)----------------------------
-tools/mihomo/*.exe
-tools/mihomo/*.dat
-tools/mihomo/*.mmdb
-tools/mihomo/config.yaml
-tools/mihomo/cache.db*
-tools/mihomo/logs/
+tools/mihomo/*
 !tools/mihomo/README.md
 
 # ---- Python --------------------------------------------------------------
@@ -46,7 +46,20 @@ data/*.log
 *.tmp
 
 # ---- 打包产物(绝不提交)--------------------------------------------------
-# packaginguild.bat 生成:程序包、安装包,以及打包专用的虚拟环境
+# packaging/build.bat 生成:程序包、安装包,以及打包专用的虚拟环境
 build/
 dist/
 packaging/.venv-build/
+
+# ---- 研究材料与私有工作区文件(绝不提交)----------------------------
+AGENTS.md
+.zcode/
+.zcodeignore
+.spec-workflow/
+docs/
+course-report/
+work/
+
+# 热插拔获取链路(代码可执行,只保留说明,不提交用户的链路)
+extensions/acquire/*
+!extensions/acquire/README.md

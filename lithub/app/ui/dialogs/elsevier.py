@@ -1,4 +1,4 @@
-"""Elsevier Scopus 在线搜索:搜 → 勾选 → 选目标分组 → 入库(与页面的 elsevier-modal 相同)。"""
+"""Elsevier Scopus 在线搜索:搜 → 勾选 → 选目标分组 → 入库。"""
 from __future__ import annotations
 
 from PySide6 import QtCore, QtWidgets

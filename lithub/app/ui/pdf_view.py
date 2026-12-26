@@ -1,6 +1,6 @@
 """内置 PDF 阅读器:PyMuPDF 把页面渲染成图,Qt 负责显示。
 
-浏览器页面是把 ``/api/papers/{id}/pdf`` 交给浏览器自带的阅读器;app 窗口对应的是这里。
+app 窗口点「打开PDF」:在这里渲染,或交给系统默认程序。
 没有用 QtPdf——PySide6 近几个版本的 wheel 里已经不带它,而项目本来就依赖 PyMuPDF
 (页数、书签、全文校验都在用),用它渲染不引入任何新东西:一页 30 毫秒上下。
 
@@ -48,6 +48,10 @@ class PdfReader(QtWidgets.QDialog):
         self._fit_width = True
         self._zoom = _PT
         self._cache: dict[tuple, QtGui.QPixmap] = {}
+        self._search_query = ""
+        self._search_page: int | None = None
+        self._search_hits = []
+        self._highlights = []
 
         n = self._doc.page_count
         bar = QtWidgets.QHBoxLayout()
@@ -59,6 +63,7 @@ class PdfReader(QtWidgets.QDialog):
         self.spin.setToolTip("页码")
         bar.addWidget(self.spin)
         bar.addWidget(theme.label(f"/ {n} 页"))
+        bar.addWidget(theme.tool_button("下一页 ▶", "下一页(PageDown / →)", self.next_page))
         bar.addSpacing(12)
         bar.addStretch(1)
         bar.addWidget(theme.label("缩放", "hint"))
@@ -89,6 +94,18 @@ class PdfReader(QtWidgets.QDialog):
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 8)
         lay.addLayout(bar)
+        search_bar = QtWidgets.QHBoxLayout()
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("在 PDF 中查找")
+        self.search.returnPressed.connect(self.find_next)
+        shortcut = QtGui.QShortcut(QtGui.QKeySequence.StandardKey.Find, self)
+        shortcut.activated.connect(self.search.setFocus)
+        search_bar.addWidget(self.search, 1)
+        search_bar.addWidget(theme.button("上一处", slot=lambda: self.find_next(-1)))
+        search_bar.addWidget(theme.button("下一处", slot=self.find_next))
+        self.search_result = theme.label("", "hint")
+        search_bar.addWidget(self.search_result)
+        lay.addLayout(search_bar)
         lay.addWidget(self.view, 1)
         self._show_new_page()
 
@@ -100,6 +117,60 @@ class PdfReader(QtWidgets.QDialog):
     def go(self, page: int) -> None:
         self._page = max(0, min(self._doc.page_count - 1, page))
         self._show_new_page()
+
+    def find_next(self, direction: int = 1) -> None:
+        query = self.search.text().strip()
+        if not query or not self._doc.page_count:
+            self._search_query = ""
+            self._search_page = None
+            self._search_hits = []
+            self.search_result.clear()
+            self._draw_highlights()
+            return
+
+        if query == self._search_query and self._search_page == self._page:
+            self._search_match += direction
+            if 0 <= self._search_match < len(self._search_hits):
+                self._draw_highlights(scroll=True)
+                return
+            offset = 1
+        else:
+            offset = 0
+
+        self._search_query = query
+        count = self._doc.page_count
+        for step in range(offset, count + offset):
+            page = (self._page + direction * step) % count
+            hits = self._doc[page].search_for(query)
+            if hits:
+                self._search_page, self._search_hits = page, hits
+                self._search_match = 0 if direction == 1 else len(hits) - 1
+                self.go(page)
+                self._draw_highlights(scroll=True)
+                return
+        self._search_page, self._search_hits = None, []
+        self.search_result.setText("未找到")
+        self._draw_highlights()
+
+    def _draw_highlights(self, scroll: bool = False) -> None:
+        for item in self._highlights:
+            self.scene.removeItem(item)
+        self._highlights.clear()
+        if self._search_page != self._page:
+            return
+        page = self._doc[self._page]
+        zoom = self._current_zoom()
+        for index, hit in enumerate(self._search_hits):
+            hit = hit * page.rotation_matrix
+            rect = QtCore.QRectF(hit.x0 * zoom, hit.y0 * zoom, hit.width * zoom, hit.height * zoom)
+            active = index == self._search_match
+            fill = QtGui.QColor(244, 171 if active else 216, 30, 125)
+            item = self.scene.addRect(rect, QtGui.QPen(QtCore.Qt.PenStyle.NoPen), QtGui.QBrush(fill))
+            self._highlights.append(item)
+            if active and scroll:
+                self.view.ensureVisible(item)
+        self.search_result.setText(
+            f"第 {self._page + 1} 页 · {self._search_match + 1}/{len(self._search_hits)}")
 
     def prev_page(self) -> None:
         self.go(self._page - 1)
@@ -177,3 +248,4 @@ class PdfReader(QtWidgets.QDialog):
         self.spin.blockSignals(True)
         self.spin.setValue(self._page + 1)
         self.spin.blockSignals(False)
+        self._draw_highlights()

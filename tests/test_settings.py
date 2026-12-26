@@ -1,4 +1,4 @@
-"""开关登记处(lithub/settings.py)与「设置」接口:项目里每一个启用 / 禁用都由用户在页面上决定。
+"""开关登记处(lithub/settings.py)与「设置」接口:项目里每一个启用 / 禁用都由用户在界面上决定。
 
 纪律(用户 2026-12-07):程序不替用户决定启用还是禁用。这里守住它的几条底线:
 
@@ -27,6 +27,9 @@ ORIGINAL = {
     "acquire.options.multisource.require_proxy": False,
     "acquire.options.multisource.proxy_url": "",
     "acquire.options.multisource.proxy_yaml": "",
+    "acquire.options.multisource.private_vpn": False,
+    "acquire.options.multisource.vpn_start_timeout": 25,
+    "acquire.options.multisource.skip_verification": False,
     "connectors.scihub.max_retries": 2,
     "acquire.options.multisource.scihub_timeout": 60,
     "acquire.options.multisource.scihub_switch_interval": 10,
@@ -38,7 +41,6 @@ ORIGINAL = {
     "acquire.options.multisource.oa_env_proxy": False,
     # 用户 2026-12-07 当面定的
     "connectors.scihub.enabled": True,
-    "app.ui": "app",             # 用桌面 app 窗口替代浏览器页面,默认 app 窗口
     # 原有的行为
     "app.pdf_reader": "builtin",  # 原页面在浏览器自带的阅读器里看 PDF → app 里是内置阅读器
     # 这次新加的可选能力:默认关
@@ -56,7 +58,12 @@ ORIGINAL = {
     "connectors.cdp.proxy_domains": [],
     "connectors.cdp.proxy_autostart": None,
     "import_defaults.enrich": True,
+    "app.open_last_library": False,
     "app.manage_files": "copy",
+    # 2.0-b2 AI 工具层的新开关:默认全部最保守(批量关 / 小上限 / 人工确认)
+    "ai_tools.allow_batch_actions": False,
+    "ai_tools.batch_max_items": 50,
+    "ai_tools.confirmation_mode": "human",
 }
 
 QUICK = {"acquire.options.multisource.unpaywall",
@@ -145,8 +152,7 @@ def _code_index():
     """(各源文件的语法树, 整个代码库里被引用过的名字)。
 
     「被引用」按语法树算:真实的变量名 / 属性名(``fn(...)``、``obj.fn``、``target=fn``),
-    字符串里的不算——配置键 ``"app.open_browser"`` 里恰好带着死函数 ``open_browser``
-    的名字,按文本搜会把它当成活的。"""
+    字符串里的不算——配置键文本里恰好带着某个死函数的名字时,按文本搜会误把它当成活的。"""
     import ast
     root = Path(__file__).resolve().parent.parent
     trees, referenced = {}, set()
@@ -206,12 +212,9 @@ def test_a_switch_in_the_window_is_actually_read_by_the_code(sw):
 
 
 def test_the_dead_switch_guard_spots_a_key_nobody_reads():
-    """护栏本身要灵。``app.open_browser`` 是现成的反例:代码里只有 main.open_browser()
-    这一个读取处,而那个函数没有任何调用方(start.bat 开浏览器是 desktop.py 自己做的)
-    ——所以它不在设置窗口里。哪天有人把它真正接上了,这条会提醒:那时可以把它加回去。"""
+    """护栏本身要灵:代码里没有任何读取处的键不会出现在设置窗口的登记表。"""
     assert _live_readers("app.not_a_real_key") == []
-    assert _live_readers("app.open_browser") == []
-    assert "app.open_browser" not in {s.key for s in settings.BUILTIN}
+    assert "app.not_a_real_key" not in {s.key for s in settings.BUILTIN}
 
 
 # ------------------------------------------------ 取值与校验
@@ -305,7 +308,7 @@ def test_a_key_that_sits_in_the_file_with_its_default_value_is_not_marked_modifi
 
 def test_origins_use_the_shared_vocabulary(client):
     """来历只有几种说法(settings.py 开头的 docstring);数值与开 / 关由界面按 default 现算。"""
-    vocab = ("原模块", "原有行为", "原有配置项", "用户 ", "新加的可选项")
+    vocab = ("原模块", "原有行为", "原有配置项", "用户 ", "新加的可选项", "AI 工具")
     for g in client.get("/api/settings").json()["groups"]:
         for s in g["switches"]:
             assert s["origin"].startswith(vocab), (s["key"], s["origin"])
@@ -461,7 +464,7 @@ def test_a_broken_config_file_is_never_overwritten(client):
     path = Path(m.cfg.root) / "config" / "config.local.json"
     path.write_text("{ not json", encoding="utf-8")
     r = client.post("/api/settings", json={"values": {"connectors.cdp.domain_gate": False}})
-    assert r.status_code == 400 and "不是合法的 JSON" in r.json()["detail"]
+    assert r.status_code == 400 and "不是合法的 JSON" in r.json()["error"]["message"]
     assert path.read_text("utf-8") == "{ not json"
 
 
@@ -532,18 +535,3 @@ def test_an_api_key_is_masked_and_backed_up_inside_secrets(client, monkeypatch):
     assert secret.read_text("utf-8") == "sk-second\n"
     assert (secret.parent / "ai_api_key.txt.bak-ui-20261207-010203").read_text("utf-8") == "sk-first\n"
     assert _item(client.get("/api/settings").json(), key)["masked"] == "sk***(共 9 个字符)"
-
-
-# ------------------------------------------------ 页面
-
-def test_the_page_offers_a_settings_dialog_with_apply_save_cancel(client):
-    html = client.get("/").text
-    for needle in ('id="btn-settings"', 'id="settings-modal"', 'id="st-nav"',
-                   'id="st-content"', 'id="st-apply"', 'id="st-save"', 'id="st-cancel"',
-                   'id="chain-options"'):
-        assert needle in html, needle
-    js = client.get("/static/app.js").text
-    for needle in ('api("/api/settings")', "function openSettings", "async function stApply",
-                   '"lh:settings"', "ca-quick"):
-        assert needle in js, needle
-    assert "ca-more" in js and "更多选项…" in js     # 发起前的弹窗里也能进设置

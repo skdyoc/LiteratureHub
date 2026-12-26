@@ -50,7 +50,7 @@ def import_folder(win) -> None:
     win.store.set(_LAST_ROOT, root)
 
     def job() -> dict:
-        return win.api.post(paths.IMPORT, {"root": root, "enrich": True})
+        return win.api.post(paths.IMPORT, {"root": root})
 
     def done(r: dict) -> None:
         papers = r.get("papers") or []
@@ -76,7 +76,8 @@ def import_pdf(win) -> None:
 
     def job() -> dict:
         parts = [(Path(f).name, Path(f).read_bytes()) for f in files]
-        return win.api.upload(paths.IMPORT_PDF, parts, enrich="true")
+        enrich = win.api.setting("import_defaults.enrich")
+        return win.api.upload(paths.IMPORT_PDF, parts, enrich=str(enrich if enrich is not None else True).lower())
 
     def done(j: dict) -> None:
         results = j.get("results") or []

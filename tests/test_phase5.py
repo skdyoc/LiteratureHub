@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import AIP_MD, make_paper
+from conftest import AIP_MD, make_paper, open_test_db
 
 import lithub.main as m
 from lithub import managed as mg
@@ -74,7 +74,7 @@ def test_managed_purge_guard_rejects_escape(tmp_path):
     except ValueError:
         pass
     # purge only touches inside the root
-    db = Database(tmp_path / "t.db")
+    db = open_test_db(tmp_path / "t.db")
     pid, _ = db.upsert_paper("normal", import_root="r")
     db.set_field(pid, "title", "T", "filename", 0.5)
     evil = (tmp_path / "data" / "library")
@@ -90,28 +90,51 @@ def test_managed_purge_guard_rejects_escape(tmp_path):
 # ---------------- removal with attachment option ------------------------------
 
 def test_remove_with_and_without_attachments(client, papers_root, hermetic_cfg):
+    """Originals are never deleted; managed copies are purged only with
+    delete_managed=true and only when nobody else references the asset."""
     from lithub import managed_v2 as mv2
     _import(client, papers_root)
     pid = _paper(client, "2025_Experimental")["id"]
     client.post("/api/library/adopt", json={"paper_ids": [pid]})
-    # phase-8: managed copies are title-named data/library/{title}.pdf
+    # imported external files stay in place; no title-named managed copy is
+    # fabricated for an existing tree
     mfile = mv2._managed_pdf_path(m.cfg, m.db, pid)
     assert mfile.is_file()
     original = papers_root / "2025_Experimental_heat_transfer_exchanger" / "paper.pdf"
+    assert original.is_file()
 
-    # delete WITHOUT attachments: managed copy stays, original stays
+    # delete WITHOUT attachments: source file stays
     r = client.delete(f"/api/papers/{pid}")
     assert r.status_code == 200 and r.json()["delete_managed"] is False
-    assert mfile.is_file() and original.is_file()
+    assert original.is_file()
 
-    # re-import, delete WITH attachments: managed copy gone, original stays
-    _import(client, papers_root)
-    pid2 = _paper(client, "2025_Experimental")["id"]
-    r = client.delete(f"/api/papers/{pid2}?delete_managed=true")
+    # a genuine upload lives in data/library/{asset_id}.pdf
+    pdf = b"%PDF-1.4 upload-managed-copy " + b"u" * 64
+    up = client.post("/api/import/pdf?enrich=false",
+                     files={"files": ("2024_Managed_upload.pdf", pdf,
+                                      "application/pdf")}).json()
+    pid2 = up["results"][0]["paper_id"]
+    asset_id = up["results"][0]["asset_id"]
+    mfile2 = mv2._managed_pdf_path(m.cfg, m.db, pid2)
+    assert mfile2.is_file() and mfile2.name == f"{asset_id}.pdf"
+    assert mfile2.parent == m.cfg.root / "data" / "library"
+
+    # delete without attachments leaves the managed copy; with attachments
+    # removes only that managed copy
+    client.delete(f"/api/papers/{pid2}")
+    assert mfile2.is_file()
+    # re-upload, then delete with attachments
+    up2 = client.post("/api/import/pdf?enrich=false",
+                      files={"files": ("2024_Managed_upload_2.pdf", pdf,
+                                       "application/pdf")}).json()
+    pid3 = up2["results"][0]["paper_id"]
+    mfile3 = mv2._managed_pdf_path(m.cfg, m.db, pid3)
+    assert mfile3.is_file()
+    r = client.delete(f"/api/papers/{pid3}?delete_managed=true")
     body = r.json()
     assert body["purged"]["files_removed"] >= 1
-    assert not mfile.exists()    # managed copy removed
-    assert original.is_file()    # source tree untouched
+    assert not mfile3.exists()
+    assert original.is_file()    # source trees are never touched
     job = client.get("/api/jobs").json()[0]
     assert job["kind"] == "remove_paper" and "delete_managed=True" in job["detail"]
 
@@ -145,27 +168,38 @@ def test_pdf_upload_import_dedup_and_naming(client, hermetic_cfg):
     d = client.get(f"/api/papers/{res['paper_id']}").json()
     assert d["title"] == "Uploaded paper analysis" and d["year"] == 2015
     assert d["pdf_status"] == "available"
-    # phase-8: uploads land title-named at data/library/{title}.pdf as the
-    # PRIMARY row (no folder tree, no separate managed mirror row)
+    # 2.0: content-addressed asset file data/library/{asset_id}.pdf (no title
+    # in the filename, no folder tree); title is display-only metadata
     frow = next(f for f in d["files"] if f["kind"] == "pdf")
     lib_root = m.cfg.root / "data" / "library"
+    assert frow["asset_id"] == res["asset_id"]
     assert Path(frow["path"]).parent == lib_root
-    assert "Uploaded paper analysis" in Path(frow["path"]).name
+    assert Path(frow["path"]).name == f"{res['asset_id']}.pdf"
+    assert "Uploaded paper analysis" not in Path(frow["path"]).name
     assert not [d2 for d2 in lib_root.iterdir() if d2.is_dir()]
     # served inline
     pr = client.get(f"/api/papers/{res['paper_id']}/pdf")
     assert pr.status_code == 200 and b"upload-test" in pr.content
     assert "inline" in pr.headers.get("content-disposition", "")
 
-    # same bytes again -> duplicate skipped
+    # same bytes again (different operation) -> a NEW asset/link; AssetStore
+    # never silently reuses by sha256, and the old file stays on disk
     r2 = _upload(client, "whatever_name.pdf", pdf)
-    assert r2.json()["results"][0]["status"] == "duplicate_skipped"
+    res2 = r2.json()["results"][0]
+    assert res2["status"] == "imported"
+    assert res2["asset_id"] != res["asset_id"]
+    assert Path(frow["path"]).is_file()
+    d2 = client.get(f"/api/papers/{res2['paper_id']}").json()
+    frow2 = next(f for f in d2["files"] if f["kind"] == "pdf")
+    assert frow2["asset_id"] == res2["asset_id"]
+    assert Path(frow2["path"]).is_file() and Path(frow2["path"]) != Path(frow["path"])
 
-    # same NAME different bytes -> folder gets -2
+    # same NAME different bytes -> folder gets -2 and another new asset
     r3 = _upload(client, "2015_Uploaded_paper_analysis.pdf", b"%PDF-other")
     res3 = r3.json()["results"][0]
     assert res3["status"] == "imported"
     assert res3["folder"] == "2015_Uploaded_paper_analysis-2"
+    assert res3["asset_id"] not in {res["asset_id"], res2["asset_id"]}
 
 
 def test_pdf_inline_disposition(client, papers_root):

@@ -294,8 +294,13 @@ def test_runner_lands_a_verified_pdf_and_records_the_source(client):
         (pid,))]
     assert len(files) == 1
     final = Path(files[0]["path"])
-    assert final.parent == Path(m.cfg.root) / "data" / "library"   # 标题命名的托管副本
-    assert final.name == f"{TITLE}.pdf" and final.is_file()
+    assert final.parent == Path(m.cfg.root) / "data" / "library"
+    # 2.0: files are content-addressed by asset_id; title is display-only
+    from lithub.asset_store import AssetStore
+    detail = AssetStore(m.cfg, m.db).paper_files(pid)
+    asset_id = next(f["asset_id"] for f in detail if f["kind"] == "pdf")
+    assert final.name == f"{asset_id}.pdf" and final.is_file()
+    assert TITLE not in final.name
     assert pdfcheck.is_complete(final)
     assert _usage(m, "test_service") == 1
     assert [dict(j)["status"] for j in m.db._conn.execute(
@@ -325,8 +330,9 @@ def test_runner_never_lands_a_bad_file(client, kind, expected):
     assert p["items"][str(pid)].startswith(expected + ":")
     assert str(pid) not in p["sources"]
     assert m.db.paper_row(pid)["pdf_status"] != "available"
-    workdir = Path(m.cfg.root) / "data" / "downloads" / f"p{pid}"
-    assert not any(workdir.iterdir())                      # 坏文件已清掉,不留残
+    from lithub.services.tasks import task_temp_root
+    workdir = task_temp_root(m.cfg.root, r["task_id"]) / f"p{pid}"
+    assert not workdir.exists() or not any(workdir.iterdir())  # 坏文件已清掉,不留残
     assert not (Path(m.cfg.root) / "data" / "library").exists()
 
 
@@ -389,10 +395,14 @@ def test_runner_refuses_an_unconfigured_chain(client):
         def fetch(self, paper, workdir, ctx):
             raise AssertionError("must not be called")
 
+    before = m.db._conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE task_type='acquire'").fetchone()[0]
     with pytest.raises(NotConfigured) as e:
         runner.start(_Off(), [pid], cfg=m.cfg, db=m.db, skip_group=m.SKIP_GROUP)
     assert "secrets/xxx.txt" in str(e.value)
-    assert all(st["state"] != "running" for st in runner._RUNS.values())
+    after = m.db._conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE task_type='acquire'").fetchone()[0]
+    assert after == before
 
 
 def test_open_batch_failure_is_reported_for_every_paper(client):
@@ -434,6 +444,30 @@ def test_cancel_stops_after_the_current_paper(client):
     assert p["items"][str(pids[0])].startswith("error: stopped")
     assert p["items"][str(pids[1])] == "cancelled"
     assert p["items"][str(pids[2])] == "cancelled" and p["done"] == 3
+    assert p["unstarted"] == 2
+
+
+def test_failed_batch_preserves_log_and_finalizes_even_if_close_fails(client):
+    import lithub.main as m
+    pid = _paper(m)
+    for _ in range(3):
+        m.db.create_job("test", None, "done", "")
+    logs = []
+
+    def close(ctx):
+        raise RuntimeError("cleanup failed")
+
+    chain = _Static(lambda *args: {"status": "error", "reason": "timeout"})
+    chain.close_batch = close
+    bid = runner.start(chain, [pid], cfg=m.cfg, db=m.db,
+                       skip_group=m.SKIP_GROUP, log=logs.append)["batch_id"]
+    runner.wait_all()
+    p = runner.progress(bid)
+    assert p["state"] == "done" and p["current"] is None
+    assert "cleanup failed" in p["error"]
+    assert any(f"batch #{bid}" in line and "timeout" in line for line in logs)
+    row = m.db._conn.execute("SELECT * FROM jobs WHERE id=?", (bid,)).fetchone()
+    assert row["status"] == "error" and "cleanup failed" in row["detail"]
 
 
 def test_cancel_endpoint_stops_a_running_batch(client):
@@ -450,10 +484,13 @@ def test_cancel_endpoint_stops_a_running_batch(client):
                      skip_group=m.SKIP_GROUP)
     bid = r["batch_id"]
     assert entered.wait(10)
-    # 交出去的进度是副本:调用方改它不会改到批次的真实状态
+    # 交出去的进度是副本:调用方改它不会改到批次的真实状态(DB 持久化)
     handout = runner.progress(bid)
     handout["items"]["999"] = "tampered"
-    assert "999" not in runner._RUNS[bid]["items"]
+    assert "999" not in runner.progress(bid)["items"]
+    assert "999" not in (m.db._conn.execute(
+        "SELECT state_json FROM tasks WHERE id=?",
+        (r["task_id"],)).fetchone()[0])
 
     assert client.post(f"/api/acquire/batch/{bid}/cancel").status_code == 200
     release.set()
@@ -466,13 +503,28 @@ def test_cancel_endpoint_stops_a_running_batch(client):
     assert client.post("/api/acquire/batch/999999999/cancel").status_code == 404
 
 
-def test_finished_runs_are_pruned_but_a_running_one_is_kept(monkeypatch):
-    monkeypatch.setattr(runner, "_KEEP_RUNS", 3)
-    monkeypatch.setattr(runner, "_RUNS", {
-        1: {"state": "done"}, 2: {"state": "done"}, 3: {"state": "done"},
-        4: {"state": "done"}, 5: {"state": "running"}})
-    runner._prune()
-    assert sorted(runner._RUNS) == [2, 3, 4, 5]   # 最近 3 个已结束的 + 正在跑的
+def test_progress_is_database_backed_and_old_memory_state_is_gone(client):
+    """2.0-b2: batch state is a persistent task row; module-level in-memory
+    batch dictionaries are gone and progress stays readable after the worker
+    thread finishes."""
+    import lithub.main as m
+    from lithub.services import tasks as ts
+    pid = _paper(m, "10.9999/persist", name="chain/persist")
+    r = runner.start(_Static(lambda p, w, c: {"status": "error", "reason": "x"}),
+                     [pid], cfg=m.cfg, db=m.db, skip_group=m.SKIP_GROUP)
+    _wait_done(client, r["batch_id"])
+    assert not hasattr(runner, "_RUNS") and not hasattr(runner, "_THREADS")
+    assert not hasattr(m, "_batch_progress") and not hasattr(m, "_batch_threads")
+    assert not hasattr(m, "_cdp_batches")
+    p = runner.progress(r["batch_id"])
+    assert p["task_id"] == r["task_id"]
+    assert p["items"][str(pid)] == "error: x"
+    task = ts.get_task(m.db, r["task_id"])
+    assert task["status"] == "failed" and task["legacy_job_id"] == r["batch_id"]
+    # clearing all runtime handles never loses progress (it is in SQLite)
+    m._task_manager()._threads.clear()
+    m._task_manager()._active_ids.clear()
+    assert runner.progress(r["batch_id"])["items"][str(pid)] == "error: x"
 
 
 def test_runner_accepts_a_file_name_relative_to_the_workdir(client):
@@ -616,6 +668,86 @@ def test_multisource_prefers_open_access_and_books_every_call(client, monkeypatc
     assert calls == ["openalex", "fetch:https://oa.example/x.pdf"]
     assert _usage(m, "openalex") == 1
     assert _usage(m, "scihub") == 0 and _usage(m, "unpaywall") == 0   # 没配邮箱
+
+
+@pytest.mark.parametrize("detected", [True, False])
+def test_batch_real_downloader_uses_detected_route(client, monkeypatch, detected):
+    import requests
+    import types
+    import lithub.main as m
+    from lithub.connectors.literature_downloader.proxy_manager import ProxyManager
+    url = "http://127.0.0.1:10809"
+    _fake_vpn(monkeypatch, types.SimpleNamespace(proxy_url=url) if detected else None)
+    _fake_openalex(monkeypatch, None)
+    _opt(m, "acquire.options.multisource.scihub_mirrors", ["https://mirror.invalid"])
+    _opt(m, "acquire.options.multisource.env_proxy", detected)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.setattr(ProxyManager, "select_best_proxy",
+                        lambda self: next(iter(self.proxies), None))
+    routes = []
+
+    def offline(self, request, **kwargs):
+        routes.append(kwargs["proxies"].get("https"))
+        raise requests.ConnectionError("offline DNS")
+
+    monkeypatch.setattr(requests.Session, "send", offline)
+    pid = _paper(m)
+    bid = client.post("/api/acquire/batch", json={
+        "chain": "multisource", "paper_ids": [pid]}).json()["batch_id"]
+    p = _wait_done(client, bid)
+    assert routes == [url if detected else None] * 2
+    assert p["items"][str(pid)].startswith("site_unreachable:")
+    assert f"batch #{bid}" in (m.cfg.root / "data/cdp_batch_errors.log").read_text("utf-8")
+
+
+def test_real_scihub_download_through_batch_api(client, tmp_path, monkeypatch):
+    import requests
+    import types
+    import lithub.main as m
+    from lithub.connectors.literature_downloader.proxy_manager import ProxyManager
+    url = "http://127.0.0.1:10809"
+    _fake_vpn(monkeypatch, types.SimpleNamespace(proxy_url=url))
+    _fake_openalex(monkeypatch, None)
+    _opt(m, "acquire.options.multisource.scihub_mirrors", ["https://mirror.invalid"])
+    monkeypatch.setattr(ProxyManager, "select_best_proxy", lambda self: None)
+    pdf = _make_pdf(tmp_path / "download.pdf", f"doi {DOI} {TITLE}").read_bytes()
+    seen = []
+
+    def offline(self, request, **kwargs):
+        seen.append((request.url, kwargs["proxies"]["https"]))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = pdf
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", offline)
+    pid = _paper(m)
+    bid = client.post("/api/acquire/batch", json={
+        "chain": "multisource", "paper_ids": [pid]}).json()["batch_id"]
+    p = _wait_done(client, bid)
+    assert seen == [(f"https://mirror.invalid/{DOI}", url)]
+    assert p["sources"] == {str(pid): "scihub"}
+    assert m.db.paper_row(pid)["pdf_status"] == "available"
+    assert Path(m.db.get_file(pid, "pdf")["path"]).read_bytes() == pdf
+
+
+def test_startup_proxy_only_reaches_opted_in_sessions(monkeypatch):
+    import os
+    import requests
+    from lithub import desktop, proxy_env
+    from lithub.acquire.download_session import DownloadSession
+    monkeypatch.setattr(proxy_env, "_saved", {})
+    url = "https://mirror.invalid"
+    proxy = "http://127.0.0.1:10809"
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+    monkeypatch.setenv("NO_PROXY", "localhost")
+    desktop._drop_proxy_env()
+    for trust in (True, False):
+        with DownloadSession(requests.Session(), trust) as session:
+            actual = session.merge_environment_settings(url, {}, None, None, None)
+            assert actual["proxies"].get("https") == (proxy if trust else None)
+    assert proxy_env.startup_proxies("http://localhost/") == {}
+    assert "HTTPS_PROXY" not in os.environ
 
 
 def test_multisource_falls_back_to_scihub(client, monkeypatch):
@@ -1061,7 +1193,11 @@ def test_multisource_clears_a_stale_file_before_asking_scihub(client, monkeypatc
     from lithub.acquire.chains import multisource
     _fake_vpn(monkeypatch)
     pid = _paper(m)
-    workdir = Path(m.cfg.root) / "data" / "downloads" / f"p{pid}"
+    from lithub.services.tasks import task_temp_root
+    next_id = int(m.db._conn.execute(
+        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='tasks'),0)+1"
+    ).fetchone()[0])
+    workdir = task_temp_root(m.cfg.root, next_id) / f"p{pid}"
     workdir.mkdir(parents=True, exist_ok=True)
     stale = workdir / (multisource._safe_name(DOI) + ".pdf")
     stale.write_bytes(b"%PDF-1.4 stale copy that failed the gate earlier")
@@ -1346,12 +1482,50 @@ def test_batch_endpoint_runs_the_named_chain(client, monkeypatch):
     assert _usage(m, "openalex") == 1
 
 
+def test_acquire_batch_idempotency_reuses_task_and_conflicts_on_changed_params(
+        client, monkeypatch):
+    import lithub.main as m
+    _no_scihub(m)
+    pid = _paper(m)
+    calls = _fake_openalex(monkeypatch, {"pdf_urls": ["https://oa.example/x.pdf"]})
+    _fake_fetch(monkeypatch, calls)
+    body = {"paper_ids": [pid], "chain": "multisource",
+            "idempotency_key": "acq-idem-1"}
+    r1 = client.post("/api/acquire/batch", json=body)
+    assert r1.status_code == 200, r1.text
+    b1 = r1.json()
+    _wait_done(client, b1["batch_id"])
+    calls_before = len(calls)
+
+    # same key + same params after completion: existing task reused, no new fetch
+    r2 = client.post("/api/acquire/batch", json=body)
+    assert r2.status_code == 200, r2.text
+    b2 = r2.json()
+    assert b2["task_id"] == b1["task_id"] and b2["batch_id"] == b1["batch_id"]
+    assert b2["reused"] is True
+    assert len(calls) == calls_before
+    rows = [t for t in client.get(
+        "/api/v1/tasks?task_type=acquire").json()["tasks"]
+        if t.get("idempotency_key") == "acq-idem-1"]
+    assert len(rows) == 1
+
+    # same key + different params -> 409 TASK_IDEMPOTENCY_CONFLICT
+    pid2 = _paper(m, doi="10.9999/acq-test-2",
+                  title="Second acquisition idempotency paper",
+                  name="chain/two")
+    r3 = client.post("/api/acquire/batch", json={
+        "paper_ids": [pid2], "chain": "multisource",
+        "idempotency_key": "acq-idem-1"})
+    assert r3.status_code == 409, r3.text
+    assert r3.json()["error"]["code"] == "TASK_IDEMPOTENCY_CONFLICT"
+
+
 def test_batch_endpoint_rejects_unknown_and_unconfigured_chains(client):
     import lithub.main as m
     pid = _paper(m)
     r = client.post("/api/acquire/batch",
                     json={"paper_ids": [pid], "chain": "no-such-chain"})
-    assert r.status_code == 404 and "no-such-chain" in r.json()["detail"]
+    assert r.status_code == 404 and "no-such-chain" in r.json()["error"]["message"]
 
     class _Off(AcquireChain):
         NAME = "test_api_off"
@@ -1374,7 +1548,7 @@ def test_batch_endpoint_rejects_unknown_and_unconfigured_chains(client):
         monkey.undo()
         registry.reset()
     assert r.status_code == 501
-    assert "secrets/xxx.txt" in r.json()["detail"]
+    assert "secrets/xxx.txt" in r.json()["error"]["message"]
     assert m.db.paper_row(pid)["pdf_status"] != "available"
 
 
@@ -1389,16 +1563,56 @@ def test_batch_endpoint_without_chain_keeps_the_legacy_path(client, monkeypatch)
     assert p["items"][str(pid)] == "downloaded" and "chain" not in p
 
 
+def test_legacy_acquire_batch_worker_is_registered_for_wait_all(
+        client, monkeypatch):
+    """The legacy (no-chain) batch thread must be tracked by _batch_threads
+    so wait_all_batches() joins it before tests close the shared DB."""
+    import lithub.main as m
+    pid = _paper(m)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_acquire(p, doi, row):
+        entered.set()
+        release.wait(5)
+        return {"status": "downloaded", "via": "open_access"}
+
+    monkeypatch.setattr(m, "_try_acquire", slow_acquire)
+    r = client.post("/api/acquire/batch", json={"paper_ids": [pid]})
+    assert r.status_code == 200
+    body = r.json()
+    bid = body["batch_id"]
+    assert body.get("task_id")
+    assert entered.wait(5), "legacy batch worker did not start"
+    # the legacy worker is tracked by the TaskManager (no module-level list)
+    assert body["task_id"] in m._task_manager().local_active_task_ids()
+    waited = []
+    waiter = threading.Thread(
+        target=lambda: (m.wait_all_batches(10), waited.append(True)),
+        daemon=True)
+    waiter.start()
+    try:
+        time.sleep(0.2)
+        assert waiter.is_alive(), (
+            "wait_all_batches returned while the legacy batch worker ran")
+    finally:
+        release.set()
+    waiter.join(10)
+    assert waited
+    p = _wait_done(client, bid)
+    assert p["items"][str(pid)] == "downloaded"
+
+
 def test_cdp_chain_is_a_thin_adapter(client, monkeypatch):
     import lithub.main as m
     chain = acquire.get("cdp", m.cfg)
     asked = []
     monkeypatch.setattr(m, "_start_cdp_batch",
-                        lambda ids, ui: asked.append((ids, ui)) or
+                        lambda ids: asked.append(ids) or
                         {"batch_id": 7, "eligible": ids, "rejected": [],
                          "progress": "x"})
-    out = chain.run_batch([3, 4], "ui-1")
-    assert asked == [([3, 4], "ui-1")] and out["batch_id"] == 7
+    out = chain.run_batch([3, 4])
+    assert asked == [[3, 4]] and out["batch_id"] == 7
 
     # not configured -> said up front, with the reason (a config without any key)
     bare = type("Bare", (), {"get": lambda self, key, default=None: default})()
@@ -1450,37 +1664,44 @@ def test_cdp_batch_with_nothing_eligible_starts_nothing(client, monkeypatch):
     monkeypatch.setattr(CdpDownloader, "start", boom)
     has_pdf = _paper(m, "10.9999/has-pdf", name="chain/has-pdf")
     m.db.set_status(has_pdf, pdf_status="available")
-    running = m._new_cdp_state([987654])           # somebody's batch, in progress
-    m._cdp_batches[987654] = running
+    from lithub.services import tasks as ts
+    running, _ = ts.create_task(
+        m.db, task_type="cdp_batch", params={"paper_ids": [987654]},
+        items=[{"item_key": "987654", "item_type": "paper"}],
+        requires_inspection=True)
+    ts.start_task(m.db, running["id"], m._task_manager().boot_id)
     try:
-        ui = client.get("/api/version").json()["ui_build"]
         r = client.post("/api/cdp/batch",
-                        json={"paper_ids": [has_pdf, 424242], "ui": ui})
+                        json={"paper_ids": [has_pdf, 424242]})
         assert r.status_code == 200, r.text
         body = r.json()
         assert body["eligible"] == [] and body["batch_id"] is None
         assert body["progress"] is None
         assert [x["reason"] for x in body["rejected"]] == [
             "pdf already available", "not_found"]
-        assert running["state"] == "running" and running["cancelled"] is False
+        row = ts.get_task(m.db, running["id"])
+        assert row["status"] == "running" and row["cancel_requested"] is False
         assert m.db._conn.execute(
             "SELECT COUNT(*) FROM jobs WHERE kind='batch_cdp'").fetchone()[0] == 0
     finally:
-        m._cdp_batches.pop(987654, None)
+        ts.finish_task(m.db, running["id"], "cancelled", cancelled=True)
 
 
 def test_runner_with_nothing_eligible_records_nothing(client):
     import lithub.main as m
     pid = _paper(m)
     m.db.set_status(pid, pdf_status="available")
-    before = set(runner._RUNS)
+    before = m.db._conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE task_type='acquire'").fetchone()[0]
     r = runner.start(_Static(lambda *a: {}), [pid], cfg=m.cfg, db=m.db,
                      skip_group=m.SKIP_GROUP)
     assert r == {"batch_id": None, "total": 0, "eligible": [],
                  "rejected": [{"paper_id": pid,
                                "reason": "pdf already available"}],
                  "chain": "test_static", "progress": None}
-    assert set(runner._RUNS) == before
+    assert m.db._conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE task_type='acquire'"
+    ).fetchone()[0] == before
     assert m.db._conn.execute(
         "SELECT COUNT(*) FROM jobs WHERE kind='batch_acquire'"
     ).fetchone()[0] == 0

@@ -1,8 +1,8 @@
 """开关登记处 —— 项目里每一个「启用 / 禁用 / 取值」类的可调项都在这里声明一次。
 
 设计纪律(用户 2026-12-07 明确):**启用还是禁用,由用户决定,程序不替用户决定。**
-凡是会影响行为的取舍,都在这里登记成一个 ``Switch``;页面的「设置」窗口
-(web/app.js 的 Settings)照登记处自动生成控件,由用户自己勾。新增功能时:只要它
+凡是会影响行为的取舍,都在这里登记成一个 ``Switch``;app 的「⚙ 设置」窗口
+照登记处自动生成控件,由用户自己勾。新增功能时:只要它
 有一个「做 / 不做」或「取哪个值」的选择,就登记一个开关,**不要在代码里写死**,
 更不要因为「不推荐」就默认关掉——把选择权交给用户,把后果在 hint 里写清楚。
 
@@ -13,12 +13,13 @@
 - ``原有行为``   —— 这次改造之前项目就在这么跑;
 - ``原有配置项`` —— 改造之前就有的配置键,默认值是 ``config.DEFAULTS`` 里那个;
 - ``用户 YYYY-MM-DD 决定`` —— 用户当面定下的;
-- ``新加的可选项`` —— 这次新加的能力,不打开就不起作用。
+- ``新加的可选项`` —— 这次新加的能力,不打开就不起作用;
+- ``AI 工具…`` —— 2.0-b2 新加的 AI 工具层开关(默认关闭 / 保守 / 最保守人工确认)。
 
 拿不准默认值时,选「保持原样」的那一个:原有行为不改,新能力默认不启用。
 
 取值优先级:``config/config.local.json`` 里写了的 > ``config.DEFAULTS`` > ``Switch.default``。
-页面上「应用 / 保存」= 把改动的键写进 ``config.local.json``(先留一份备份
+界面上「应用 / 保存」= 把改动的键写进 ``config.local.json``(先留一份备份
 ``config.local.json.bak-ui-<时间>``,原子写入),然后立刻重新加载配置——不用重启服务。
 值等于默认值时,键会从本地配置里删掉(本地配置只留与默认不同的项)。
 
@@ -49,13 +50,13 @@ JSON = "json"        # JSON 对象 / 数组(原样写入)
 SECRET = "secret"    # 密钥文件的内容(见模块 docstring)
 KINDS = (BOOL, INT, FLOAT, STR, CHOICE, LIST, JSON, SECRET)
 
-#: 页面「应用 / 保存」时留下的配置备份,最多留这么多份(只清本程序自己建的 .bak-ui-*)
+#: 界面「应用 / 保存」时留下的配置备份,最多留这么多份(只清本程序自己建的 .bak-ui-*)
 KEEP_BACKUPS = 10
 
 
 @dataclass(frozen=True)
 class Switch:
-    """一个可由用户在页面上决定的开关。字段就是界面上的样子。"""
+    """一个可由用户在界面上决定的开关。字段就是界面上的样子。"""
 
     key: str                      # 完整的配置键(点分),也是接口里的标识
     label: str                    # 界面上的名字
@@ -211,6 +212,24 @@ BUILTIN: tuple[Switch, ...] = (
            group="AI 助手", kind=SECRET, name="ai_key", origin="原有配置项",
            hint="写进 secrets/ 下的密钥文件(路径见配置 connectors.ai.api_key_file),不进配置、不进代码"),
 
+    # ---- AI 工具 ----
+    Switch("ai_tools.allow_batch_actions", "允许 AI 工具批量操作", False,
+           group="AI 工具", origin="AI 工具新能力，默认关闭",
+           hint="开 = AI 工具/CLI 可一次处理多篇文献(受「AI 工具批量最多篇数」限制);"
+                "关 = 批量请求直接拒绝(batch_disabled)"),
+    Switch("ai_tools.batch_max_items", "AI 工具批量最多篇数", 50,
+           group="AI 工具", kind=INT, min=1, max=1000,
+           origin="AI 工具初始保守默认值，用户可调整",
+           hint="AI 工具一次批量请求允许的最大条目数;超出会拒绝(batch_too_large)"),
+    Switch("ai_tools.confirmation_mode", "AI 工具确认方式", "human",
+           group="AI 工具", kind=CHOICE,
+           origin="AI 工具新能力，默认最保守的人工确认",
+           choices=(("human", "人工确认(桌面 UI 会话 / CLI 真实终端)"),
+                    ("headless", "无头模式(具 tools:write + tools:confirm 的已认证客户端自行确认)"),
+                    ("always_preview", "总是先预览再按模式确认")),
+           hint="human = 写操作必须由人在桌面界面或真实终端确认;headless = 已认证外部客户端"
+                "可自行确认;always_preview = 所有工具(含只读)都先预览"),
+
     # ---- 在线服务 ----
     Switch("connectors.openalex.mailto", "OpenAlex 联系邮箱", "",
            group="在线服务", kind=STR, name="openalex_mailto", origin="原有配置项",
@@ -231,31 +250,25 @@ BUILTIN: tuple[Switch, ...] = (
     Switch("import_defaults.enrich", "导入时自动联网补全元数据", True,
            group="导入与启动", origin="原有配置项",
            hint="Crossref / OpenAlex,免费无密钥;关 = 导入时不联网,只用本地提取的元数据"),
+    Switch("app.open_last_library", "下次启动直接进入此库", False,
+           group="导入与启动", origin="新加的可选项，启动页默认列出本机文献库",
+           hint="此库为安装版当前选择时跳过列表。仍可在「库管理」中切换，或用 --choose-library 显示列表。"),
     Switch("app.manage_files", "导入时如何处理文件", "copy",
            group="导入与启动", kind=CHOICE, origin="原有配置项",
            choices=(("copy", "复制进 data/library(原文件不动)"),
                     ("reference", "只建索引,不复制")),
            hint="copy = 托管副本,PDF / MD 由本系统提供;reference = 只记路径,原目录搬走后打不开"),
-    # 这里不放「启动后自动打开浏览器」(app.open_browser):代码里没有任何地方读它
-    # (开浏览器是 desktop.py 自己做的;main.open_browser() 是个没人调用的旧函数),
-    # 放进来就是一个拨了没用的假开关。tests/test_settings.py 有护栏。
+    # HTML 前端已移除 (2.0-b1):界面只有 app 窗口,「用哪个界面」不再是可选项
+    # —— --ui 只在启动时选 app|none(不打开界面只起服务),没有对应配置开关。
+    # tests/test_settings.py 的 _live_readers 护栏继续守住「不放拨了没用的开关」。
 
     # ---- 界面 ----
-    # 界面本身也是一个「用哪个」的取舍:桌面 app 窗口(lithub/app/,不依赖浏览器)与
-    # 原来的浏览器页面功能相同、后端是同一个,用哪个由用户决定。
-    Switch("app.ui", "启动后打开哪个界面", "app",
-           group="界面", kind=CHOICE, origin="用户 2026-12-07 决定", restart=True,
-           choices=(("app", "app 窗口(不依赖浏览器)"),
-                    ("browser", "浏览器页面(原来的方式)")),
-           hint="两种界面的功能相同,后端是同一个服务、同一个库。改了要重启才生效;"
-                "app 窗口开着时浏览器页面照样能打开(地址见启动时的控制台)。"
-                "app 窗口需要 PySide6:没装时启动会如实说明原因,并问这次是否改用浏览器页面"),
     Switch("app.pdf_reader", "点「打开PDF」时用什么看", "builtin",
            group="界面", kind=CHOICE, origin="原有行为",
            choices=(("builtin", "app 内置阅读器(翻页、缩放)"),
                     ("system", "交给系统默认程序(通常是浏览器)")),
-           hint="原页面是在浏览器自带的阅读器里看 PDF,app 窗口对应的是内置阅读器。"
-                "内置阅读器用 PyMuPDF 渲染;没装时自动改用系统默认程序并提示"),
+           hint="app 窗口点「打开PDF」:内置阅读器用 PyMuPDF 渲染(翻页、缩放);"
+                "没装 PyMuPDF 时自动改用系统默认程序并提示"),
 )
 
 
@@ -353,7 +366,8 @@ def default_of(sw: Switch) -> Any:
 
 
 def local_path(cfg) -> Path:
-    return Path(cfg.root) / "config" / "config.local.json"
+    from .core.libraries import profile
+    return profile(cfg.root) / "config" / "config.local.json"
 
 
 def _read_local(cfg) -> tuple[dict, str]:
@@ -367,9 +381,9 @@ def _read_local(cfg) -> tuple[dict, str]:
     try:
         obj = json.loads(text)
     except json.JSONDecodeError as e:
-        raise ValueError(f"{path} 不是合法的 JSON({e});请先手工修好,再在页面上改设置") from e
+        raise ValueError(f"{path} 不是合法的 JSON({e});请先手工修好,再在界面里改设置") from e
     if not isinstance(obj, dict):
-        raise ValueError(f"{path} 的内容不是 JSON 对象,页面上无法修改")
+        raise ValueError(f"{path} 的内容不是 JSON 对象,界面上无法修改")
     return obj, text
 
 
@@ -564,7 +578,7 @@ def apply(cfg, values: dict) -> dict:
         for key, raw in (values or {}).items():
             sw = known.get(key)
             if sw is None:
-                errors[key] = f"没有登记过的设置项:{key}(页面上没有它,不能从这里写入)"
+                errors[key] = f"没有登记过的设置项:{key}(界面上没有它,不能从这里写入)"
                 continue
             if sw.kind == SECRET:
                 if raw is None or (isinstance(raw, str) and raw.strip()):

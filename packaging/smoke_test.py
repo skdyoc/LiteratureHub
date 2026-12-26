@@ -4,10 +4,12 @@ scratch copy, and stop it again. Nothing here touches a real library.
     python packaging/smoke_test.py dist\\LiteratureHub\\LiteratureHub.exe [--port 8799]
 
 Checked: --selftest passes; the first run creates config\\config.local.json
-next to the exe; the service answers on the configured port and serves the
-frontend; papers can be imported and found again (word search and Chinese
-substring search); a second launch only reports "already running"; a restart
-still sees the data; nothing is written into _internal.
+next to the exe; the service answers on the configured port (/api/v1/health,
+public version axes); the removed HTML frontend is not served or bundled;
+papers can be imported and found again through the Bearer-authenticated v1
+API (word search and Chinese substring search); a second launch
+(--no-browser) only reports "already running"; a restart still sees the data;
+nothing is written into _internal.
 
 The service is stopped by its own PID. POST /api/shutdown is deliberately
 never called: it kills every Chrome/Edge whose command line contains a
@@ -43,11 +45,13 @@ PAPERS = {
 }
 
 
-def http(method: str, url: str, body=None, timeout: float = 30):
+def http(method: str, url: str, body=None, timeout: float = 30, headers=None):
     """-> (status, bytes). Never goes through a proxy: this is loopback."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=timeout) as r:
@@ -106,7 +110,7 @@ class Service:
             if self.proc.poll() is not None:
                 return False          # it died: do not sit out the timeout
             try:
-                if http("GET", f"{base}/api/version", timeout=2)[0] == 200:
+                if http("GET", f"{base}/api/v1/health", timeout=2)[0] == 200:
                     return True
             except OSError:
                 pass
@@ -122,6 +126,15 @@ class Service:
             self.proc.kill()          # this PID only - see the module docstring
             self.proc.wait(timeout=30)
         time.sleep(1.0)               # let Windows release the port
+
+
+def owner_token(app_root: Path) -> str:
+    """Read the desktop_owner token from the DPAPI credential file (same user)."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from lithub.auth.owner import load_owner_credentials
+    return load_owner_credentials(app_root).token("desktop_owner")
 
 
 def tree(root: Path) -> list[str]:
@@ -148,8 +161,11 @@ def main(argv: list[str] | None = None) -> int:
 
     scratch = Path(tempfile.mkdtemp(prefix="literaturehub-smoke-"))
     app = scratch / exe.parent.name
-    shutil.copytree(exe.parent, app)          # never run inside dist/ itself
-    exe = app / exe.name
+    app.mkdir()
+    for name in ("LiteratureHub.exe", "lithub.exe"):
+        shutil.copy2(exe.parent / name, app / name)
+    shutil.copytree(exe.parent / "_internal", app / "_internal")
+    exe = app / "lithub.exe"
     internal = app / "_internal"
     base = f"http://127.0.0.1:{a.port}"
     failed: list[str] = []
@@ -194,34 +210,42 @@ def main(argv: list[str] | None = None) -> int:
         check(ready, f"service answers on {base}/", svc.tail())
         try:
             if ready:
-                status, raw = http("GET", f"{base}/api/version")
-                check(status == 200 and "ui_build" in json.loads(raw),
-                      "/api/version reports a ui_build")
+                status, raw = http("GET", f"{base}/api/v1/version")
+                ver = json.loads(raw) if status == 200 else {}
+                check(status == 200 and all(k in ver for k in
+                                            ("product", "api", "schema", "config", "protocol")),
+                      "/api/v1/version reports the version axes", raw[:200])
                 status, raw = http("GET", f"{base}/")
-                check(status == 200 and b"window.__UI_BUILD" in raw,
-                      "/ serves the page", f"status {status}")
-                status, raw = http("GET", f"{base}/static/app.js")
-                bundled = (internal / "web" / "app.js").stat().st_size
-                check(status == 200 and len(raw) == bundled,
-                      "/static/app.js is the bundled frontend",
-                      f"status {status}, {len(raw)} vs {bundled} bytes")
-
-                status, raw = http("POST", f"{base}/api/import",
+                check(status == 404, "/ no longer serves an HTML page",
+                      f"status {status}")
+                check(not (app / "web").exists() and not (internal / "web").exists(),
+                      "no HTML frontend is bundled")
+                tok = owner_token(app)
+                auth = {"Authorization": f"Bearer {tok}"}
+                status, raw = http("GET", f"{base}/api/v1/stats")
+                check(status == 401 and b"auth_required" in raw,
+                      "protected API requires a Bearer token", raw[:200])
+                status, raw = http("POST", f"{base}/api/v1/import",
                                    {"root": str(papers), "enrich": False},
-                                   timeout=180)
+                                   timeout=180, headers=auth)
                 check(status == 200, "importing a folder of papers", raw[:300])
-                status, raw = http("GET", f"{base}/api/stats")
+                status, raw = http("GET", f"{base}/api/v1/stats", headers=auth)
                 stats = json.loads(raw)
                 check(status == 200 and stats.get("papers") == len(PAPERS),
                       "both papers are in the database", raw[:200])
-                status, raw = http("GET", f"{base}/api/papers?query=zymurgy")
+                status, raw = http("GET", f"{base}/api/v1/papers?query=zymurgy",
+                                   headers=auth)
                 check(status == 200 and items(raw), "word search finds the paper")
                 # a substring cut out of the middle of a phrase: this is what the
                 # trigram tokenizer is for (no word boundaries in Chinese)
-                status, raw = http("GET", f"{base}/api/papers?query="
-                                   + urllib.parse.quote("据压缩") + "&mode=substring")
+                status, raw = http("GET", f"{base}/api/v1/papers?query="
+                                   + urllib.parse.quote("据压缩") + "&mode=substring",
+                                   headers=auth)
                 check(status == 200 and items(raw),
                       "Chinese substring search finds the paper", raw[:200])
+                status, raw = http("GET", f"{base}/api/stats", headers=auth)
+                check(status == 200 and json.loads(raw).get("papers") == len(PAPERS),
+                      "legacy /api compatibility still answers")
                 check((app / "data" / "library.db").is_file()
                       and any((app / "data" / "library").glob("*")),
                       "database and managed copies live next to the exe")
@@ -243,7 +267,9 @@ def main(argv: list[str] | None = None) -> int:
         check(ready, "service starts again", svc.tail())
         try:
             if ready:
-                status, raw = http("GET", f"{base}/api/stats")
+                tok2 = owner_token(app)
+                status, raw = http("GET", f"{base}/api/v1/stats",
+                                   headers={"Authorization": f"Bearer {tok2}"})
                 check(status == 200 and json.loads(raw).get("papers") == len(PAPERS),
                       "the papers survived the restart")
         finally:

@@ -1,17 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for the Windows build: one folder, console app.
-
-    pyinstaller --noconfirm --clean packaging/LiteratureHub.spec
-    (or simply run packaging\\build.bat, which also makes the installer)
-
-Output: dist/LiteratureHub/LiteratureHub.exe (+ _internal/). The program keeps
-its config/, data/ and secrets/ NEXT TO the exe (lithub.config.default_root),
-so this folder is what the installer ships and what a portable zip contains.
-The frontend and the config template are program files: they travel inside
-_internal/ (lithub.config.web_dir / PACKAGE_ROOT).
-
-packaging/VERSION is the single source of the version number.
-"""
+"""Shared runtime for a native GUI and a console client."""
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
@@ -51,7 +39,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=[],
     datas=[
-        (str(ROOT / "web"), "web"),
+        (str(ROOT / "packaging" / "VERSION"), "packaging"),
         (str(ROOT / "config" / "config.example.json"), "config"),
     ],
     # uvicorn picks its protocol/loop modules by name at start-up, which no
@@ -76,7 +64,7 @@ def _dead_weight(entry) -> bool:
 
 a.datas = [e for e in a.datas if not _dead_weight(e)]
 a.binaries = [e for e in a.binaries if not _dead_weight(e)]
-if not any("PySide6" in str(e[0]) for e in (a.binaries + a.datas)):
+if not any(str(e[0]).lower().endswith("qt6core.dll") for e in (a.binaries + a.datas)):
     raise SystemExit("PySide6/Qt libraries were not collected - use packaging\build.bat "
                      "(it puts packaging\build-site on PYTHONPATH)")
 
@@ -93,12 +81,17 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=True,               # the console window is the on/off switch
+    console=False,
     icon=str(ROOT / "packaging" / "literaturehub.ico"),
     version=version_info,
 )
+cli = EXE(
+    pyz, a.scripts, [], exclude_binaries=True, name="lithub",
+    debug=False, strip=False, upx=False, console=True,
+    icon=str(ROOT / "packaging" / "literaturehub.ico"), version=version_info,
+)
 coll = COLLECT(
-    exe,
+    exe, cli,
     a.binaries,
     a.datas,
     strip=False,

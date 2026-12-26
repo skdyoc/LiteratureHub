@@ -1,7 +1,6 @@
-"""获取全文的编排(与 web/app.js 的 acquireWithChains / runFrameworkChain / startCdpBatch / legacyAcquire
-逐条对应)。顺序只在界面这一侧排,后端每次只跑一条链路。
+"""获取全文的编排。顺序只在界面这一侧排,后端每次只跑一条链路。
 
-整个编排在**一个工作线程**里顺序执行——页面里的每个 ``await`` 在这里是一次阻塞的接口调用;
+整个编排在**一个工作线程**里顺序执行(每次接口调用都是阻塞的);
 要用到界面(确认框、询问弹窗、进度窗、通知)时经 ``ui_call`` 转到主线程。
 ``win.run`` 把它登记为「在跑的任务」,关窗口时据此问一句。
 """
@@ -120,7 +119,7 @@ class AcquireController:
         if not todo:
             self._toast("所选文献均已有 PDF,无需获取")
             return
-        pick, ask_checked = ui_call(self._bar_state)       # 重扫之后再读,与页面同一顺序
+        pick, ask_checked = ui_call(self._bar_state)       # 重扫之后再读,同一顺序
         if not win.chains:                       # 老后端:保持原行为
             return self._legacy_acquire(todo)
 
@@ -141,9 +140,20 @@ class AcquireController:
                 + " → ".join(f"「{c.get('label')}」" for c in order) + "。继续?"):
             return
 
+        if order[0].get("server_plan"):
+            from uuid import uuid4
+            from .workers import ui_post
+            result = win.api.post("/api/v1/tasks", {
+                "task_type": "acquire", "idempotency_key": uuid4().hex,
+                "params": {"paper_ids": todo, "chains": [c["name"] for c in order]}})
+            self._toast(f"已提交任务 #{result['id']}，共 {len(todo)} 篇")
+            ui_post(win.open_task_center)
+            return
+
         got: dict[int, str] = {}                 # pid -> via(来源)
         rejected: dict[int, str] = {}            # pid -> 原因(不合格的文献)
         tried: set[int] = set()                  # 至少交给过某条链路的文献
+        summary = []
         for chain in order:
             remaining = [i for i in todo if i not in got]
             if not remaining:
@@ -155,11 +165,17 @@ class AcquireController:
             for x in r["rejected"]:
                 rejected[x["paper_id"]] = x["reason"]
             tried.update(r["eligible"])
-            if r["stopped"]:                     # 用户主动停止:整个序列停下,不再回退
-                break
+            summary.extend(r.get("errors", []))
+            if r["stopped"]:
+                msg = f"获取已停止，成功 {len(got)} / {len(todo)} 篇"
+                if r.get("unstarted"):
+                    msg += f"，当前链路有 {r['unstarted']} 篇未开始"
+                self._toast("。".join([msg, *summary]), True)
+                ui_call(win.refresh_after_acquire, ids)
+                return
 
         msg, is_err = chain_logic.acquire_summary(got, len(todo), rejected, tried)
-        self._toast(msg, is_err)
+        self._toast("。".join([msg, *summary]), is_err or bool(summary))
         ui_call(win.refresh_after_acquire, ids)
 
     # ---- 一条纯 HTTP 链路:后端逐篇取、过闸、入库,这里只管进度条 --------------------------
@@ -170,6 +186,8 @@ class AcquireController:
         eligible: list = []
         chunks = texts.chunk_list(ids)
         shown = False
+        unstarted = 0
+        errors = []
         state = {"stopped": False, "lost": False, "bid": None}
 
         def on_stop() -> None:                   # runs on the GUI thread
@@ -218,6 +236,12 @@ class AcquireController:
                 state["lost"] = True
                 break
             sources = p.get("sources") or {}
+            if p.get("error"):
+                errors.append(p["error"])
+            if p.get("cancelled"):
+                state["stopped"] = True
+            if state["stopped"]:
+                unstarted = p.get("unstarted", 0) + len(ids) - base - len(chunk)
             for pid, st in (p.get("items") or {}).items():
                 if st == "downloaded":
                     got[int(pid)] = sources.get(pid) or chain["name"]
@@ -225,7 +249,8 @@ class AcquireController:
         self._hide_progress()
         if state["lost"]:
             self._toast("批次的进度查不到了(后台服务可能重启过),这一段不再等待", True)
-        return {"downloaded": got, "rejected": rejected, "eligible": eligible, "stopped": state["stopped"]}
+        return {"downloaded": got, "rejected": rejected, "eligible": eligible,
+                "stopped": state["stopped"], "unstarted": unstarted, "errors": errors}
 
     # ---- 一条自带任务面板的链路(CDP):整批交给 start_cdp_batch,等它结束 --------------------
     def _run_panel_chain(self, chain: dict, ids: list) -> dict:
@@ -245,15 +270,10 @@ class AcquireController:
         """批次结束时返回 {downloaded, rejected, eligible, cancelled, started} —— 编排靠它知道
         哪些文献拿到了、用户有没有点「结束整批」。直接点「CDP批量下载」时没有人读这个返回值。"""
         win, api = self.win, self.win.api
-        ui = win.ui_build or api.version()       # never post "unknown" by accident
-        win.ui_build = ui
         try:
-            resp = api.post(paths.CDP_BATCH, {"paper_ids": ids, "ui": ui})
+            resp = api.post(paths.CDP_BATCH, {"paper_ids": ids})
         except ApiError as e:
-            # 旧界面会被后端直接拒绝(它显示不出任务面板),这里的提示就是要读的东西
             self._toast("CDP 批量启动失败: " + e.message, True)
-            if "Ctrl+F5" in e.message:
-                ui_call(win.show_stale_banner)
             return dict(_IDLE)
         rejected = resp.get("rejected") or []
         eligible = resp.get("eligible") or []
@@ -269,18 +289,20 @@ class AcquireController:
         ui_call(win.cdp_panel.start, bid, len(eligible))
 
         def on_update(p: dict) -> None:
-            if p.get("ui_stale"):
-                ui_call(win.show_stale_banner)
             ui_call(win.cdp_panel.update_panel, p)
 
         p = poll_until(api, paths.CDP_PROGRESS.format(bid),
-                       is_final=lambda x: x.get("state") in ("done", "error"),
-                       on_update=on_update, interval=win.poll_interval,
-                       params={"ui": ui} if ui else None)
+                       is_final=lambda x: (x.get("state") in
+                                           ("done", "error", "interrupted")
+                                           or bool(x.get("interrupted"))),
+                       on_update=on_update, interval=win.poll_interval)
         # 篇数从 items 数:progress 里的 results 只带最后 20 条(后端截断)
         items = p.get("items") or {}
         ok = sum(1 for st in items.values() if st == "downloaded")
-        if p.get("state") == "done":
+        interrupted = bool(p.get("interrupted")
+                           or p.get("state") == "interrupted"
+                           or p.get("inspection_required"))
+        if p.get("state") == "done" and not interrupted:
             ui_call(win.cdp_panel.hide_panel)
             msg, warn = texts.cdp_done_message(p, ok)
             # 被别的链路编排时总汇由编排方给;这里只报 CDP 自己值得注意的事
@@ -289,13 +311,17 @@ class AcquireController:
             if not orchestrated or skipped or hosts:
                 self._toast(msg, warn)
         else:
-            # 出错时面板【不关】:里面的说明(例如"页面过期请 Ctrl+F5")就是要读的东西
+            # 出错/中断时面板【不关】:里面的说明就是要读的东西(中断需人工检查,
+            # 不自动重跑,也不进入下一条回退链路)
+            if interrupted and not p.get("detail"):
+                p = {**p, "detail": texts.CDP_STATUS_HINT["interrupted"]}
             ui_call(win.cdp_panel.mark_error, p)
         ui_call(win.refresh_after_cdp)
         return {"downloaded": [int(pid) for pid, st in items.items() if st == "downloaded"],
                 "rejected": rejected, "eligible": eligible,
-                # 用户点了「结束整批」,或批次出错:编排方据此停下,不再回退到别的链路
-                "cancelled": bool(p.get("cancelled")) or p.get("state") == "error",
+                # 用户点了「结束整批」、批次出错或中断:编排方据此停下,不再回退到别的链路
+                "cancelled": (bool(p.get("cancelled"))
+                              or p.get("state") == "error" or interrupted),
                 "started": True}
 
     # ---- 老行为(后端没有链路接口时的退路):一次批量请求,OA 优先、失败转 CDP --------------

@@ -3,13 +3,11 @@
 ; Normally built by packaging\build.bat, which passes the version and expects
 ; the app in ..\dist\LiteratureHub\ (made by LiteratureHub.spec). By hand:
 ;
-;     "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DMyAppVersion=1.1.0 packaging\installer.iss
+;     "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DMyAppVersion=<version> packaging\installer.iss
 ;
 ; Per-user install, no administrator prompt, into
 ;     %LOCALAPPDATA%\Programs\LiteratureHub
-; The app keeps config\, data\ and secrets\ next to its exe, so the install
-; folder IS the library. The uninstaller removes only the program files it
-; installed and leaves that data alone.
+; Installation files and user libraries have separate roots.
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.0.0"
@@ -29,6 +27,7 @@ VersionInfoVersion={#MyAppVersion}.0
 DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+AllowNoIcons=yes
 ; no administrator rights needed, and none asked for: an all-users install
 ; would land in Program Files, where the app cannot keep its data folder
 PrivilegesRequired=lowest
@@ -54,10 +53,13 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [InstallDelete]
 ; the previous build's bundle may contain modules this one no longer has
-Type: filesandordirs; Name: "{app}\_internal"
+Type: filesandordirs; Name: "{app}\_internal"; Check: UpgradingLiteratureHub
 
 [Files]
-Source: "..\dist\LiteratureHub\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "installed.flag"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\LiteratureHub\LiteratureHub.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\LiteratureHub\lithub.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\LiteratureHub\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -67,5 +69,18 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
 
-; [UninstallDelete] is deliberately absent: config\, data\ and secrets\ in
-; {app} belong to the user (the library itself lives there) and are kept.
+; [UninstallDelete] is deliberately absent. User data is kept on uninstall.
+
+[Code]
+function UpgradingLiteratureHub(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\LiteratureHub.exe')) and
+            FileExists(ExpandConstant('{app}\unins000.exe'));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if DirExists(ExpandConstant('{app}\_internal')) and not UpgradingLiteratureHub() then
+    Result := 'The selected folder contains another application. Choose an empty folder.';
+end;

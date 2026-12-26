@@ -109,7 +109,7 @@ SWITCH_INTERVAL = Switch(
     hint="原模块链路用的是模块里写死的 10 篇,这一项只对本链路生效")
 MIRRORS = Switch(
     f"{_OPT}.scihub_mirrors", "Sci-Hub 镜像列表", [], group=G_SH, kind="list",
-    origin="原模块行为(留空 = 用模块内置的 9 个镜像)",
+    origin="原模块行为(留空使用模块内置的镜像列表)",
     placeholder="https://sci-hub.se",
     hint="每行一个地址,按顺序尝试;留空用模块内置的镜像列表。只对本链路生效")
 
@@ -141,6 +141,15 @@ PROXY_URL = Switch(
     origin="原模块的 proxy_url 参数",
     hint="填了就不再自动检测,Sci-Hub 请求走这个地址(按原模块的方式先测一次延迟);"
          "留空 = 按上面两项自动检测")
+PRIVATE_VPN = Switch(
+    f"{_OPT}.private_vpn", "使用本机加密订阅", False, group=G_PROXY,
+    origin="新加的可选项", hint="优先使用当前 Windows 账户导入的订阅，需要允许自动启动 Mihomo。仅作用于 Sci-Hub，不改变系统代理。")
+VPN_START_TIMEOUT = Switch(
+    f"{_OPT}.vpn_start_timeout", "订阅代理启动超时（秒）", 25, group=G_PROXY, kind="int",
+    min=1, max=300, origin="新加的可选项", hint="等待本程序启动的代理内核监听本机端口。")
+SKIP_VERIFICATION = Switch(
+    f"{_OPT}.skip_verification", "本批次跳过已要求验证的镜像", False, group=G_SH,
+    origin="新加的可选项", hint="收到验证页后，当前下载批次内不再请求该站。新批次会重新尝试。")
 PROXY_YAML = Switch(
     f"{_OPT}.proxy_yaml", "代理列表 YAML 文件", "", group=G_PROXY, kind="str",
     placeholder="config/proxies.yaml",
@@ -240,6 +249,13 @@ def _mihomo_exe() -> str:
 def _autostart_note(cfg, chain) -> str:
     """「检测不到代理时会自动启动 Mihomo」这件事在链路栏里说一声——它是唯一一个
     会在用户机器上启动进程的行为,不该悄悄发生。"""
+    if chain.switch("private_vpn") and _value(cfg, chain.switch("private_vpn")):
+        from ..private_proxy import load
+        try:
+            count = len(load()["proxies"])
+        except RuntimeError as exc:
+            return str(exc)
+        return f"本机加密订阅 · {count} 个节点，按需启动独立 Mihomo"
     if not chain.switch("vpn_autostart") or not _value(cfg, chain.switch("vpn_autostart")):
         return ""
     if any(_value(cfg, chain.switch(n)) for n in ("proxy_url", "proxy_yaml", "project_proxy")):
@@ -260,7 +276,7 @@ class Chain(AcquireChain):
         RETRIES, TIMEOUT, INTERVAL, CONNECT_TIMEOUT, COOLDOWN, STOP_NOT_FOUND,
         SINGLE_ROUND, SWITCH_INTERVAL, MIRRORS,
         ENV_PROXY, OA_ENV_PROXY, VPN_DETECT, VPN_AUTOSTART, REQUIRE_PROXY,
-        PROXY_URL, PROXY_YAML, PROJECT_PROXY,
+        PROXY_URL, PROXY_YAML, PROJECT_PROXY, PRIVATE_VPN, VPN_START_TIMEOUT, SKIP_VERIFICATION,
     )
 
     def configured(self, cfg) -> tuple[bool, str]:
@@ -295,12 +311,16 @@ class Chain(AcquireChain):
         slot = ctx.slot(self.NAME)
         # 「使用项目里配置的代理」是用户打开才走的路:按项目的所有权原则拿句柄——
         # 没配代理 → url=None,全程直连;是我们拉起来的 → close_batch 里关掉
-        if ctx.option("project_proxy"):
+        if (ctx.option("project_proxy") and not ctx.option("private_vpn")
+                and not (ctx.option("proxy_yaml") or "").strip()
+                and not (ctx.option("proxy_url") or "").strip()):
             from ...connectors import proxy as proxy_mod
             slot["proxy_handle"] = proxy_mod.ensure_proxy(ctx.cfg)
 
     def close_batch(self, ctx) -> None:
         slot = ctx.slot(self.NAME)
+        from ..private_proxy import close
+        close(slot)
         handle = slot.get("proxy_handle")
         if handle is not None:
             from ...connectors import proxy as proxy_mod
@@ -337,10 +357,13 @@ class Chain(AcquireChain):
         if not ctx.option("scihub"):
             return {"status": NO_OA_VERSION,
                     "reason": f"{oa_note};Sci-Hub 已关闭(可在「设置 → 多源下载」里打开)"}
+        if ctx.cancelled():
+            return {"status": "cancelled", "reason": "批次已停止"}
+        ctx.report(pid, "fetching: Sci-Hub · 准备代理")
         downloader = self._scihub(ctx)
         if downloader is None:
             return {"status": NOT_CONFIGURED,
-                    "reason": "Sci-Hub 下载器初始化失败(原因见任务列表)"}
+                    "reason": ctx.slot(self.NAME).get("init_error", "Sci-Hub 下载器初始化失败")}
         slot = ctx.slot(self.NAME)
         _pace(float(ctx.option("scihub_interval") or 0))
         if ctx.cancelled():
@@ -350,11 +373,28 @@ class Chain(AcquireChain):
         # 下载器把「同名文件以 %PDF 开头」当作缓存命中。工作目录里若有上次留下的
         # 文件,它既然没过闸(这篇仍缺 PDF)就不会再过:清掉,免得每次拿它充数
         target.unlink(missing_ok=True)
+        session = downloader.session
+        session.begin(lambda detail: ctx.report(pid, f"fetching: {detail}"))
+        ctx.report(pid, "fetching: Sci-Hub · 选择代理并连接")
         result = downloader.download(
             doi, output_dir=str(workdir), filename=target.name,
             max_retries=int(ctx.option("scihub_max_retries")))
         if result.success and result.pdf_path:
             return {"status": DOWNLOADED, "pdf_path": result.pdf_path, "via": "scihub"}
+        if downloader.verification_hosts:
+            return {"status": "verification_required", "reason": (
+                "Sci-Hub 部分镜像要求人机验证：" + ", ".join(sorted(downloader.verification_hosts))
+                + f"。本篇有 {session.network_errors} 次连接失败，最后请求使用{session.route}")}
+        if downloader.skipped_verification_hosts and not session.attempts:
+            return {"status": "verification_required", "reason":
+                    "本批次已跳过此前要求验证的镜像：" + ", ".join(sorted(downloader.skipped_verification_hosts))}
+        failure = session.connection_failure()
+        if failure:
+            return {"status": "site_unreachable", "reason": f"{failure}。{oa_note}"}
+        if session.network_errors:
+            return {"status": "error", "reason": (
+                f"Sci-Hub 未取到，{session.attempts} 次请求中有 {session.network_errors} 次连接失败"
+                f"（{session.last_error}），最后请求使用{session.route}。{oa_note}。{result.error or ''}")}
         reason = f"{oa_note};Sci-Hub 未取到({result.error or '未知原因'})"
         note = slot.get("proxy_note")
         if note:
@@ -415,7 +455,10 @@ class Chain(AcquireChain):
                     UnpaywallClient)
                 email = email_for(ctx.cfg)
                 if email:
-                    slot["unpaywall"] = UnpaywallClient(email, trust_env=_trust(ctx))
+                    from ..download_session import DownloadSession
+                    client = UnpaywallClient(email, trust_env=_trust(ctx))
+                    client.session = DownloadSession(client.session, _trust(ctx))
+                    slot["unpaywall"] = client
             except Exception as e:       # 占位邮箱等:如实记下并跳过这一步
                 ctx.db.create_job("acquire", None, "error",
                                   f"Unpaywall 未启用: {type(e).__name__}: {e}"[:200])
@@ -449,38 +492,44 @@ class Chain(AcquireChain):
                     mirrors=list(o("scihub_mirrors") or []) or None)
                 yaml_path = (o("proxy_yaml") or "").strip()
                 url = (o("proxy_url") or "").strip()
-                if yaml_path:
-                    # 原模块的 ProxyManager.from_yaml:从文件读代理列表
-                    pm = ProxyManager.from_yaml(str(_resolve(ctx.cfg, yaml_path)))
-                    pm.trust_env = trust
-                    slot["scihub"] = SciHubDownloader(proxy_manager=pm, **kw)
+                if o("private_vpn") or yaml_path:
+                    from ..private_proxy import manager
+                    pm = manager(ctx, slot, _resolve(ctx.cfg, yaml_path), trust)
+                    if "owned_mihomo" in slot:
+                        kw["require_proxy"] = True
                 elif url:
                     # 与原模块 CLI 的 build_proxy_manager 一致:把地址变成代理管理器里的一项。
                     # (模块的 proxy_url= 参数已弃用:它不看地址,固定用默认的 127.0.0.1:7890)
-                    slot["scihub"] = SciHubDownloader(
-                        proxy_manager=ProxyManager(default_proxies=[_proxy_entry(url)],
-                                                   trust_env=trust), **kw)
+                    pm = ProxyManager(default_proxies=[_proxy_entry(url)], trust_env=trust)
                 elif o("project_proxy"):
                     handle = slot.get("proxy_handle")
                     proxies = []
                     if handle is not None and handle.url and handle.ready:
                         proxies = [_proxy_entry(handle.url)]
                     elif handle is not None and handle.url:
-                        slot["proxy_note"] = (f"项目配置的代理不可用({handle.note}),"
-                                              "Sci-Hub 这次直连")
-                    slot["scihub"] = SciHubDownloader(
-                        proxy_manager=ProxyManager(default_proxies=proxies,
-                                                   trust_env=trust), **kw)
+                        slot["proxy_note"] = f"项目配置的代理不可用({handle.note})"
+                    pm = ProxyManager(default_proxies=proxies, trust_env=trust)
                 else:
                     # 原模块的默认路径:自动检测本机代理,检测不到时(用户没关的话)
                     # 自动启动 Mihomo;都没有就直连
-                    slot["scihub"] = SciHubDownloader(
-                        auto_vpn=None if o("vpn_detect") else False,
-                        start_vpn=None if o("vpn_autostart") else False, **kw)
+                    proxies = []
+                    if o("vpn_detect"):
+                        detector = SciHubDownloader._vpn_detector(trust)
+                        found = (detector.ensure_proxy_running() if o("vpn_autostart")
+                                 else detector.detect())
+                        if found:
+                            proxies.append(_proxy_entry(found.proxy_url))
+                    pm = ProxyManager(default_proxies=proxies, trust_env=trust)
+                if kw["require_proxy"] and not pm.proxies:
+                    raise RuntimeError("已要求使用代理，但没有可用的代理地址")
+                from ..download_session import configure_scihub
+                dl = SciHubDownloader(proxy_manager=pm, **kw)
+                configure_scihub(dl, trust)
+                dl.skip_verification = bool(o("skip_verification"))
+                slot["scihub"] = dl
             except Exception as e:
-                ctx.db.create_job("acquire", None, "error",
-                                  f"Sci-Hub 下载器初始化失败: "
-                                  f"{type(e).__name__}: {e}"[:200])
+                slot["init_error"] = f"Sci-Hub 下载器初始化失败: {type(e).__name__}: {e}"[:200]
+                ctx.db.create_job("acquire", None, "error", slot["init_error"])
         return slot["scihub"]
 
 
@@ -499,6 +548,9 @@ def _mdpi_pdf(doi: str, ctx, pid: int) -> str | None:
     try:
         sess = requests.Session()
         sess.trust_env = bool(ctx.option("oa_env_proxy"))
+        if sess.trust_env:
+            from ...proxy_env import startup_proxies
+            sess.proxies.update(startup_proxies(f"https://doi.org/{doi}"))
         r = sess.get(f"https://doi.org/{doi}", timeout=(10, 20), allow_redirects=True,
                      stream=True, headers={"User-Agent": "Mozilla/5.0 (LiteratureHub)"})
         try:

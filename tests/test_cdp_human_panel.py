@@ -62,8 +62,7 @@ def _start(client, m, monkeypatch, ids, never=False):
     monkeypatch.setattr("lithub.connectors.cdp.CdpDownloader", _GatedCdp)
     monkeypatch.setattr(m, "_HUMAN_WAIT_S", 20.0)
     monkeypatch.setattr(_GatedCdp, "never_succeeds", never)
-    ui = client.get("/api/version").json()["ui_build"]
-    r = client.post("/api/cdp/batch", json={"paper_ids": list(ids), "ui": ui})
+    r = client.post("/api/cdp/batch", json={"paper_ids": list(ids)})
     assert r.status_code == 200, r.text
     return r.json()["batch_id"]
 
@@ -88,14 +87,17 @@ def _answer_gate(client, bid, action="continue"):
     return p
 
 
-def _wait_running(client, bid, timeout=30.0, need_publisher=False,
+def _wait_running(client, bid, timeout=30.0, need_publisher=True,
                   need_page=False):
     """Wait for the current paper's "running" card, answering the publisher
     gate on the way (the real batch asks that one first).
 
-    `need_publisher=True` waits until the publisher is known - that is when
-    the panel starts offering the 记住 checkbox, because before the browser
-    has entered the site nobody (human or code) knows who the publisher is."""
+    `need_publisher=True` (the default) waits until the publisher is known -
+    that is when the panel starts offering the 记住 checkbox, because before
+    the browser has entered the site nobody (human or code) knows who the
+    publisher is.  It also prevents returning on the pre-gate "opening" card:
+    answering skip there would leave this publisher unconfirmed and make the
+    NEXT paper wait out the gate timeout and get archived."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         p = client.get(f"/api/cdp/batch/{bid}/progress").json()
@@ -216,7 +218,10 @@ def test_remember_marks_this_paper_only(client, monkeypatch):
     p1 = _paper(m, "panel/m1", "10.1063/panel-m1")
     p2 = _paper(m, "panel/m2", "10.1063/panel-m2")
     bid = _start(client, m, monkeypatch, [p1, p2], never=True)
-    _wait_running(client, bid)
+    p = _wait_running(client, bid)
+    # the publisher gate has been answered, so confirming p1 is not needed
+    # again and p2 will not time out on an unconfirmed gate
+    assert p["pending"]["publisher"] == "aip"
     assert _decide(client, bid, p1, "skip_paper", remember=True,
                    kind="needs_payment").status_code == 200
     p = _finish(client, bid)
@@ -226,14 +231,13 @@ def test_remember_marks_this_paper_only(client, monkeypatch):
     assert sk and sk["kind"] == "needs_payment"
 
     # a later batch leaves the marked paper alone...
-    ui = client.get("/api/version").json()["ui_build"]
     r = client.post("/api/cdp/batch",
-                    json={"paper_ids": [p1], "ui": ui}).json()
+                    json={"paper_ids": [p1]}).json()
     assert r["eligible"] == []
     assert "已记住" in r["rejected"][0]["reason"]
     # ... while another paper from the SAME publisher is still fair game
     r2 = client.post("/api/cdp/batch",
-                     json={"paper_ids": [p2], "ui": ui}).json()
+                     json={"paper_ids": [p2]}).json()
     assert r2["eligible"] == [p2]
 
     # and the memory is revocable
@@ -252,26 +256,6 @@ def test_batch_level_stop_works_without_a_card(client, monkeypatch):
                        json={"action": "cancel"}).status_code == 200
     p = _finish(client, bid)
     assert p["cancelled"] is True
-
-
-def test_stale_page_aborts_instead_of_waiting(client, monkeypatch):
-    """A tab loaded before a code change cannot render the panel: the batch
-    must say so (Ctrl+F5) instead of looking hung - exactly what happened live
-    on 2026-09-20."""
-    import lithub.main as m
-    pid = _paper(m, "panel/st1", "10.1063/panel-st1")
-    bid = _start(client, m, monkeypatch, [pid], never=True)
-    deadline = time.time() + 40
-    p = {"state": "running"}
-    while time.time() < deadline:
-        p = client.get(f"/api/cdp/batch/{bid}/progress?ui=1-1").json()
-        if p["state"] in ("done", "error"):
-            break
-        time.sleep(0.2)
-    assert p["state"] == "error", f"stale UI must abort, got {p['state']}"
-    assert p["ui_stale"] is True
-    jobs = [j for j in m.db.list_jobs(20) if j["id"] == bid]
-    assert jobs and "Ctrl+F5" in jobs[0]["detail"]
 
 
 def test_decide_validates_input(client, monkeypatch):
@@ -307,9 +291,14 @@ class _DownloadsThenHumanRetries:
         f = out_dir / "landing.pdf"
         f.write_bytes(b"%PDF-1.4 landing-retry")
         import lithub.main as m
-        for st in m._cdp_batches.values():
-            if st.get("state") == "running":
-                (st.get("pending") or {})["request"] = "retry"
+        from lithub.services import tasks as ts
+        for task in ts.list_active_tasks(m.db, task_type="cdp_batch"):
+            if task["status"] in ("running", "awaiting_user"):
+                def mut(s):
+                    pend = s.get("pending")
+                    if isinstance(pend, dict):
+                        pend["request"] = "retry"
+                m._cdp_mutate(int(task["id"]), mut)
         return {"status": "downloaded", "pdf_path": str(f)}
 
 
@@ -318,9 +307,8 @@ def test_retry_clicked_after_download_still_lands_the_pdf(client, monkeypatch):
     pid = _paper(m, "panel/landing", "10.1063/panel-landing")
     monkeypatch.setattr("lithub.connectors.cdp.CdpDownloader",
                         _DownloadsThenHumanRetries)
-    ui = client.get("/api/version").json()["ui_build"]
     bid = client.post("/api/cdp/batch",
-                      json={"paper_ids": [pid], "ui": ui}).json()["batch_id"]
+                      json={"paper_ids": [pid]}).json()["batch_id"]
     p = _finish(client, bid)
     assert p["items"][str(pid)] == "downloaded"
     assert p["results"][-1]["status"] == "downloaded"
@@ -341,9 +329,8 @@ def test_batch_rejects_papers_archived_as_unobtainable(client, monkeypatch):
     gid = m.db.group_id_by_name(m.SKIP_GROUP, create=True)
     m.db.group_add_papers(gid, [pid])
     monkeypatch.setattr("lithub.connectors.cdp.CdpDownloader", _GatedCdp)
-    ui = client.get("/api/version").json()["ui_build"]
     r = client.post("/api/cdp/batch",
-                    json={"paper_ids": [pid], "ui": ui}).json()
+                    json={"paper_ids": [pid]}).json()
     assert r["eligible"] == []
     assert len(r["rejected"]) == 1
     assert "已归档" in r["rejected"][0]["reason"]

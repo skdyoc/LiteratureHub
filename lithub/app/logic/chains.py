@@ -4,8 +4,8 @@
 文献自动交给其余**已配置**的链路。顺序只在界面这一侧排,后端每次只跑一条——每条链路自己的
 批次语义(CDP 的单飞、任务面板、跳过 / 记住)因此原封不动。
 
-选择记在本地(``CHAIN_STORE``,页面上是 localStorage 的三个键),不进配置文件:它是这台机器上
-这个人的使用习惯,不是项目设置。
+选择记在本地(``CHAIN_STORE``,存在数据根下的 ``data/app-ui.ini``),不进配置文件:它是这台
+机器上这个人的使用习惯,不是项目设置。
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any
 
 from .texts import VIA_LABEL, reject_text
 
-#: 页面 localStorage 的三个键;app 里存在数据根下的 data/app-ui.ini(见 ui.store)
+#: 界面记忆的三个键;存在数据根下的 data/app-ui.ini(见 ui.store)
 CHAIN_STORE = {"chain": "lh.acquire.chain", "fallback": "lh.acquire.fallback",
                "ask": "lh.acquire.ask"}
 

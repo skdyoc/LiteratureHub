@@ -1,4 +1,4 @@
-"""小部件与通用对话框:确认 / 输入(对应页面的 confirm / prompt)、通知条、开关、表头的全选框。"""
+"""小部件与通用对话框:确认 / 输入、通知条、开关、表头的全选框。"""
 from __future__ import annotations
 
 from typing import Callable
@@ -19,6 +19,22 @@ def confirm(parent, text: str, title: str = "请确认", ok: str = "确定", can
     box.button(QtWidgets.QMessageBox.StandardButton.No).setText(cancel)
     box.setDefaultButton(QtWidgets.QMessageBox.StandardButton.No)
     return box.exec() == QtWidgets.QMessageBox.StandardButton.Yes
+
+
+def confirm_with_option(parent, text: str, option: str, action: str) -> bool | None:
+    box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Warning, "请确认", text,
+                                QtWidgets.QMessageBox.StandardButton.Ok
+                                | QtWidgets.QMessageBox.StandardButton.Cancel, parent)
+    box.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+    box.button(QtWidgets.QMessageBox.StandardButton.Ok).setText(action)
+    box.button(QtWidgets.QMessageBox.StandardButton.Cancel).setText("取消")
+    box.setDefaultButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+    box.setEscapeButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+    extra = QtWidgets.QCheckBox(option)
+    box.setCheckBox(extra)
+    if box.exec() != QtWidgets.QMessageBox.StandardButton.Ok:
+        return None
+    return extra.isChecked()
 
 
 def prompt(parent, label: str, text: str = "", title: str = "请输入") -> str | None:

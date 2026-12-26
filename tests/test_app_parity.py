@@ -1,13 +1,10 @@
-"""页面(web/)↔ app 窗口(lithub/app/)的对等护栏——「页面上的每一个功能都出现在 app 里」靠它守。
+"""app 窗口的接口 / 功能护栏(HTML 页面已移除,不再有页面↔app 对等检查)。
 
-三件事:
-1. **接口对等**:从 ``web/app.js`` / ``web/index.html`` 自动抽出页面调用的每一个接口路径(去掉查询串,
-   变量段与数字段归一成 ``{}``),与 ``lithub/app/paths.py`` 比对,两边必须相等。页面以后新接了一个接口而
-   app 没跟上,这里立刻红。
-2. **白名单只留给真正的死代码**:页面里有、app 没有的接口必须逐个写明原因,而且测试会去确认它所在的
-   函数在页面上确实没有任何调用方——哪天页面把它接上了,这里也会红。
-3. **功能登记**:``lithub/app/features.py`` 把页面上的每个功能对到 app 里的实现;逐项解析得到,并且在包里
-   确实被别处用到(登记了却没接线的等于没有)。
+这里只守 app 这一侧:
+1. ``lithub/app/paths.py`` 的每个接口模板都对应后端真实路由(后端 2.0-b1 起规范前缀
+   是 ``/api/v1``,``/api`` 是兼容别名;app 使用 ``/api/v1``);
+2. 每个路径常量都在 ``ENDPOINTS`` / ``EXTRA`` 里登记,不多不少;
+3. ``lithub/app/features.py`` 的每一项功能都能解析到真实实现,并且在 app 代码里被用到。
 """
 from __future__ import annotations
 
@@ -18,85 +15,57 @@ from pathlib import Path
 from lithub.app import features, paths
 
 ROOT = Path(__file__).resolve().parents[1]
-WEB = ROOT / "web"
 APP = ROOT / "lithub" / "app"
 
-#: 页面里有、app 没有的接口 → (它所在的函数名, 为什么不搬)
-DEAD_ON_PAGE = {
-    "/api/download/{}": ("download", "页面上的 download() 没有任何调用方(死代码);后端路由原样保留,不删"),
-}
+
+def _segments(template: str) -> list[str]:
+    return [s for s in template.split("/") if s]
 
 
-def page_endpoints() -> set[str]:
-    """Each /api/ literal wrapped in quotes or backticks, as a template: no query string,
-    variable segments and numeric segments written as {}."""
-    text = "\n".join((WEB / name).read_text("utf-8") for name in ("app.js", "index.html"))
-    out = set()
-    for m in re.finditer(r"""["'`](/api/[^"'`\s]+)""", text):
-        path = m.group(1).split("?", 1)[0]
-        segs = []
-        for seg in path.split("/"):
-            if seg.startswith("${"):
-                segs.append("{}")
-            elif seg.isdigit():
-                segs.append("{}")
-            else:
-                segs.append(seg.split("${", 1)[0])      # `progress${q}`: the variable is a query suffix
-        out.add("/".join(segs).rstrip("/") or "/api/")
-    return out
+def _compatible(app_template: str, route_template: str) -> bool:
+    """Segment-wise match; ``{}`` in paths.py matches any parameter segment."""
+    a = _segments(app_template.removeprefix("/api/v1"))
+    r = _segments(route_template.replace("/api/v1", "", 1).replace("/api", "", 1))
+    if len(a) != len(r):
+        return False
+    for x, y in zip(a, r):
+        if x == y:
+            continue
+        if x == "{}":
+            continue                 # wildcard: matches param or literal segment (ai/{id}/summarize)
+        if y.startswith("{") and x.startswith("{"):
+            continue
+        return False
+    return True
 
 
-def covers(app_template: str, page_template: str) -> bool:
-    """Does the app's template match the page's? Segment by segment; ``{}`` matches anything
-    (the page also writes parameters out literally, e.g. `/api/ai/${id}/tags`)."""
-    app, page = app_template.split("/"), page_template.split("/")
-    return len(app) == len(page) and all(a == p or a == "{}" for a, p in zip(app, page))
-
-
-# ================================================================ endpoints
-
-def test_the_app_talks_to_exactly_the_endpoints_the_page_talks_to():
-    page = page_endpoints()
-    assert len(page) >= 50, "从 web/app.js 抽到的接口太少——抽取规则失效了"
-    missing = sorted(t for t in page if t not in DEAD_ON_PAGE
-                     and not any(covers(a, t) for a in paths.ENDPOINTS))
-    assert not missing, f"页面在用、app 没有的接口(漏搬了): {missing}"
-    extra = sorted(a for a in paths.ENDPOINTS if not any(covers(a, t) for t in page))
-    assert not extra, f"app 里有、页面没有的接口: {extra}"
-
-
-def test_whitelisted_page_endpoints_are_really_dead():
-    js = (WEB / "app.js").read_text("utf-8")
-    for endpoint, (function, why) in DEAD_ON_PAGE.items():
-        hits = list(re.finditer(rf"\b{function}\s*\(", js))
-        assert len(hits) == 1, f"{function}() 现在有了调用方:app 也得搬这个接口({why})"
-        assert js[max(0, hits[0].start() - 9):hits[0].start()] == "function ", why
-
-
-def test_every_path_constant_is_accounted_for():
+def test_every_app_path_constant_is_accounted_for():
     constants = {v for k, v in vars(paths).items()
                  if k.isupper() and isinstance(v, str) and v.startswith("/api/")}
     assert constants == set(paths.ENDPOINTS) | set(paths.EXTRA)
     assert not set(paths.EXTRA) & set(paths.ENDPOINTS)
-    assert not set(paths.EXTRA) & page_endpoints(), "EXTRA 是「页面没有直接调」的接口"
+    assert len(constants) >= 50, "app 接口清单太短,抽取规则可能失效"
 
 
-def test_every_page_endpoint_is_a_route_of_the_service(client):
-    """两边对上了还不够:这些路径必须真的存在于后端。后端把 `/api/ai/{id}/{kind}` 拆成了
-    summarize / keypoints / tags 三条路由,所以按「段与段相容」比对:相等,或任一方是占位符。"""
+def test_every_app_endpoint_is_a_real_v1_route(client):
     import lithub.main as m
-
-    def segments(pattern: str) -> list[str]:
-        return [s if s.startswith("{") else s for s in pattern.split("/")]
-
-    def compatible(app_template: str, route: str) -> bool:
-        a, r = segments(app_template), segments(route)
-        return len(a) == len(r) and all(x == y or x == "{}" or y.startswith("{") for x, y in zip(a, r))
-
-    routes = [getattr(r, "path", "") for r in m.app.routes if getattr(r, "path", "").startswith("/api/")]
-    missing = [t for t in sorted(set(paths.ENDPOINTS) | set(paths.EXTRA))
-               if not any(compatible(t, route) for route in routes)]
+    v1_paths = list(m.app.openapi()["paths"].keys())
+    assert v1_paths and all(p.startswith("/api/v1/") for p in v1_paths)
+    cases = sorted(set(paths.ENDPOINTS) | set(paths.EXTRA))
+    missing = [t for t in cases
+               if not any(_compatible(t, route) for route in v1_paths)]
     assert not missing, f"paths.py 里有、后端没有的路由: {missing}"
+
+
+def test_the_removed_html_frontend_is_gone(client):
+    import lithub.main as m
+    assert not (ROOT / "web").exists()
+    # only API routes + the public /proxy.pac remain; no static mount / HTML page
+    schema_paths = m.app.openapi()["paths"]
+    assert all(p.startswith("/api/v1/") for p in schema_paths)
+    assert client.get("/").status_code == 404
+    assert client.get("/static/missing.js").status_code == 404
+    assert not (ROOT / "lithub" / "app" / "ui" / "web.py").exists()
 
 
 # ================================================================ features
@@ -110,14 +79,14 @@ def _resolve(target: str):
 
 
 def test_every_registered_feature_exists_and_is_wired():
-    # where the implementations live: the app package, plus desktop.py (the interface switch lives there)
-    sources = [p.read_text("utf-8") for p in APP.rglob("*.py") if p.name != "features.py"]
-    sources.append((ROOT / "lithub" / "desktop.py").read_text("utf-8"))
-    assert len(features.FEATURES) >= 80
+    sources = [p.read_text(encoding="utf-8") for p in APP.rglob("*.py")
+               if p.name != "features.py"]
+    assert len(features.FEATURES) >= 70
     for name, target in features.FEATURES.items():
         assert target.startswith("lithub.") and ":" in target, (name, target)
         obj = _resolve(target)
-        assert callable(obj) or isinstance(obj, (dict, property, tuple)), f"{name}: {target} 不是一个实现"
+        assert callable(obj) or isinstance(obj, (dict, property, tuple)), \
+            f"{name}: {target} 不是一个实现"
         leaf = target.split(":")[1].split(".")[-1]
         uses = sum(len(re.findall(rf"\b{re.escape(leaf)}\b", src)) for src in sources)
         assert uses >= 2, f"{name}: {target} 登记了却没人用(定义一次,至少还要有一处调用)"

@@ -18,6 +18,7 @@ tests/conftest.py 里有一道全局护栏(探测一律未命中、启动一律�
 import argparse
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import types
@@ -45,7 +46,9 @@ from lithub.connectors.literature_downloader import (DownloadResult,
                                                      vpn_detector as vd)
 
 ROOT = Path(__file__).resolve().parents[1]
-ORIGINAL = Path(r"D:\xfs\phd\github项目\新建文件夹")
+# 原独立模块不在仓库里;需要对照时用环境变量指向本机那份(避免把个人绝对路径写进仓库)
+_ORIGINAL_DIR = os.environ.get("LITHUB_ORIGINAL_DOWNLOADER")
+ORIGINAL = Path(_ORIGINAL_DIR) if _ORIGINAL_DIR else None
 
 #: conftest 的全局护栏会把这两个方法换掉;这里要在更低一层测真实逻辑,先把原方法留住
 REAL_TEST_PROXY = VPNDetector._test_proxy
@@ -94,7 +97,8 @@ def test_the_package_exports_everything_the_standalone_module_did():
     assert ld.__version__ == "1.0.0"
 
 
-@pytest.mark.skipif(not ORIGINAL.is_dir(), reason="原模块文件夹不在这台机器上")
+@pytest.mark.skipif(ORIGINAL is None or not ORIGINAL.is_dir(),
+                    reason="原模块文件夹不在这台机器上(可用 LITHUB_ORIGINAL_DOWNLOADER 指定)")
 def test_the_vendored_module_matches_the_standalone_one(monkeypatch):
     """恢复的凭据:逐个对照原文件夹(只读——导入时不写字节码,不在里面留任何东西)。
     multi_source_downloader.py 必须逐字节相同;其余文件里原版的每一个成员都必须还在,
@@ -663,6 +667,9 @@ def test_proxy_url_and_trust_env_parameters(monkeypatch, tmp_path):
     ('<a href="/download/123">pdf</a>', "https://m.test/download/123"),
     ('<embed src="//x.storage/e.pdf" type="application/pdf"/>', "https://x.storage/e.pdf"),
     ('<iframe src="/iframe/i.pdf"></iframe>', "https://m.test/iframe/i.pdf"),
+    ('<iframe src="https://ads.invalid/start"></iframe>', None),
+    ('<iframe src="/ad"></iframe><iframe src="/file.pdf?token=1"></iframe>',
+     "https://m.test/file.pdf?token=1"),
     ('<a href="https://other.host/f.pdf">x</a>', "https://other.host/f.pdf"),
     ("<html><body>nothing here</body></html>", None),
 ])
@@ -671,21 +678,34 @@ def test_extract_pdf_url_tries_every_layout(html, expected):
     assert d._extract_pdf_url(html, "https://m.test/10.1/x") == expected
 
 
+def test_scihub_negotiates_only_installed_decoders():
+    d = SciHubDownloader(auto_vpn=False, output_dir=None)
+    assert d.session.headers["Accept-Encoding"] == requests.utils.default_headers()["Accept-Encoding"]
+    assert "https://sci-hub.ee" in d._mirror_order
+
+
 def test_check_mirrors_reports_every_mirror(monkeypatch):
     def fake_get(url, **kw):
+        assert url.endswith("/10.1038/44565")
         if "410" in url:
             return _Resp(410)
         if "down" in url:
             raise requests.exceptions.ConnectTimeout("t")
-        return _Resp(200)
+        if "challenge" in url:
+            return _Resp(200, b"<title>Verification - Sci-Hub</title>Please complete the check")
+        if "plain" in url:
+            return _Resp(200, b"<html>Nothing here</html>")
+        return _Resp(200, b'<embed src="//x.storage/test.pdf"/>')
     monkeypatch.setattr(requests, "get", fake_get)
-    mirrors = ["https://ok.test", "https://410.test", "https://down.test"]
+    mirrors = ["https://ok.test", "https://410.test", "https://down.test",
+               "https://challenge.test", "https://plain.test"]
     monkeypatch.setattr(SciHubDownloader, "SCIHUB_MIRRORS", mirrors)
     out = SciHubDownloader.check_mirrors(timeout=3, proxies={"https": "http://127.0.0.1:1"})
     assert out[0]["mirror"] == "https://ok.test" and out[0]["ok"]       # 可用的排前面
-    assert out[0]["detail"] == "HTTP 200" and out[0]["latency_ms"] >= 0
+    assert "PDF" in out[0]["detail"] and out[0]["latency_ms"] >= 0
     assert {r["mirror"] for r in out[1:]} == set(mirrors[1:])
     by = {r["mirror"]: r for r in out}
+    assert "验证" in by["https://challenge.test"]["detail"]
     assert "永久下线" in by["https://410.test"]["detail"]
     assert by["https://down.test"]["detail"] and by["https://down.test"]["latency_ms"] is None
     assert not any(r["ok"] for r in out[1:])

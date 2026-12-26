@@ -11,35 +11,35 @@
     "仍然要手改这个文件的只有结构性的几项:端口与监听地址、数据库路径、路径映射、",
     "  专用浏览器的资料目录与调试端口、热插拔链路目录。"
   ],
-
   "app": {
     "host": "127.0.0.1",
     "port": 8765,
-    "open_browser": false,
-    "_comment_open_browser": "true=启动后自动打开浏览器(用 start.bat 时它自己会开)",
     "manage_files": "copy",
     "_comment_manage": "copy=导入时把 PDF/MD/图片复制进 data/library/(原文件不动);reference=仅索引不复制",
-    "ui": "app",
-    "_comment_ui": "启动后打开哪个界面:app=桌面 app 窗口(不依赖浏览器),browser=浏览器页面(原来的方式)。也可以在『⚙ 设置 → 界面』里改,重启后生效;或临时用 python -m lithub.desktop --ui browser 指定",
+    "open_last_library": false,
     "pdf_reader": "builtin",
     "_comment_pdf_reader": "app 窗口里点「打开PDF」:builtin=app 内置阅读器(翻页、缩放),system=交给系统默认程序(通常是浏览器)"
   },
-
   "database": {
     "path": "data/library.db",
     "_comment": "SQLite 单文件,首次启动自动创建。这是唯一数据源。"
   },
-
   "library": {
     "default_root": null,
     "_comment": "首次启动且库为空时,自动【只读】导入这个目录下的文献树;不移动/不修改原文件"
   },
-
   "import_defaults": {
     "enrich": true,
     "_comment": "导入时是否自动联网补全元数据(Crossref/OpenAlex,免费无密钥)"
   },
-
+  "ai_tools": {
+    "allow_batch_actions": false,
+    "batch_max_items": 50,
+    "confirmation_mode": "human",
+    "allowed_import_roots": [],
+    "_comment_switches": "这三个开关也可以在『⚙ 设置 → AI 工具』里改:allow_batch_actions 默认关;batch_max_items 范围 1..1000;confirmation_mode 取 human / headless / always_preview",
+    "_comment_allowed_import_roots": "结构性配置(不在设置窗口):AI 工具 import_paper 只能导入这些目录下的文献树;留空 = 只允许 library.default_root 与库里已有论文的导入根。原文件永不被移动/删除"
+  },
   "acquire": {
     "default_chain": "multisource",
     "_comment_default_chain": "页面上「获取链路」下拉框的默认值:用户没选过时先走哪条。可选值见 GET /api/acquire/chains(内置:multisource 多源下载、multisource_module 多源下载(literature_downloader 原模块)、cdp 浏览器下载)",
@@ -48,7 +48,6 @@
     "extensions_dir": "extensions/acquire",
     "_comment_extensions_dir": "热插拔链路目录(相对库根):往里面放一个 .py 文件就是一条新链路,不用重启、不用重新打包。里面的代码会被执行,只放自己写的或审过的文件"
   },
-
   "path_map": {
     "_comment": [
       "路径前缀映射:换机器 / 映射盘 / 网络共享盘时用。",
@@ -57,49 +56,41 @@
     ],
     "X:\\old-machine\\papers": "D:\\papers\\my-library"
   },
-
   "connectors": {
     "_comment": "外部服务。每一个都是可选的:没配就如实报『未配置』,不会伪造数据。",
-
     "elsevier": {
       "api_key_file": "secrets/elsevier_api_key.txt",
       "_comment": "Scopus 在线检索。申请:https://dev.elsevier.com (免费 2000 次/周)。文件内容=纯密钥一行"
     },
-
     "mineru": {
       "token_file": "secrets/mineru_token.txt",
       "endpoint": "https://mineru.net/api/v4",
       "_comment": "PDF→Markdown 转换。申请:https://mineru.net → API Keys。注意:单文件 200 页上限"
     },
-
     "unpaywall": {
       "email_file": "secrets/unpaywall_email.txt",
       "_comment": "开放获取(PDF 直链)探测。只填一个邮箱即可。留空则回退用 OpenAlex(免密钥)"
     },
-
     "scihub": {
       "enabled": true,
       "_comment_enabled": [
         "「多源下载」链路的最后一步:开放获取版本拿不到时,再试 Sci-Hub。",
         "Sci-Hub 上的文献多为未经出版方授权的版本,在部分地区有版权风险——",
-        "是否使用由你判断并自行承担;不想用就在页面的『⚙ 设置 → 多源下载 · 来源』里关掉,",
+        "是否使用由你判断并自行承担;不想用就在app 窗口的『⚙ 设置 → 多源下载 · 来源』里关掉,",
         "  或把 enabled 改成 false;",
         "链路会如实报告『Sci-Hub 已关闭』,不会假装成功,也不会影响开放获取那几步。"
       ],
       "max_retries": 2,
       "_comment_max_retries": "Sci-Hub 全部镜像都失败后的重试次数(每次会换可用的代理)。默认 2 = literature_downloader 原模块 MultiSourceDownloader 传的值;也可以在『⚙ 设置』里改"
     },
-
     "openalex": {
       "mailto": null,
       "_comment": "填邮箱可进 polite pool(更快更稳);留空也能用"
     },
-
     "crossref": {
       "mailto": null,
       "_comment": "同上,元数据补全用"
     },
-
     "ai": {
       "provider": "deepseek",
       "base_url": "https://api.deepseek.com/anthropic",
@@ -109,15 +100,20 @@
       "_comment": "AI 摘要/要点/标签建议/知识库问答。任何 OpenAI 兼容端点都行;",
       "_comment_ollama": "想完全本地免密钥:provider 改 'ollama',base_url 改 http://127.0.0.1:11434/v1"
     },
-
     "cdp": {
       "chrome_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-      "_comment_chrome_path": ["浏览器(Chrome 或 Edge)可执行文件的路径,「下载 PDF」功能要用。","这里预填的是 Chrome 在 Windows 上的标准位置;浏览器装在别处(或只用 Edge、绿色版)就改成实际路径。","填写的路径在本机不存在时,程序会到几个常见安装位置里去找,用第一个存在的","(Windows 的 Chrome 与 Edge、macOS、Linux 都在名单里,见 README「下载后还需要准备什么」)。","留 null 则下载功能如实报未配置,不会去找浏览器。","配置文件是 JSON:Windows 路径里的反斜杠要写成两个。"],
+      "_comment_chrome_path": [
+        "浏览器(Chrome 或 Edge)可执行文件的路径,「下载 PDF」功能要用。",
+        "这里预填的是 Chrome 在 Windows 上的标准位置;浏览器装在别处(或只用 Edge、绿色版)就改成实际路径。",
+        "填写的路径在本机不存在时,程序会到几个常见安装位置里去找,用第一个存在的",
+        "(Windows 的 Chrome 与 Edge、macOS、Linux 都在名单里,见 README「下载后还需要准备什么」)。",
+        "留 null 则下载功能如实报未配置,不会去找浏览器。",
+        "配置文件是 JSON:Windows 路径里的反斜杠要写成两个。"
+      ],
       "user_data_dir": "data/chrome-profile",
       "_comment_user_data_dir": "专用浏览器配置目录(独立于你日常用的浏览器;登录态只存在这里,不入库)",
       "debug_port": 9222,
       "_comment_debug_port": "调试端口;被占用时自动 +1 顺延",
-
       "proxy": null,
       "_comment_proxy": [
         "本机 HTTP 代理。部分出版商(IOP 10.1088 等)在国内必须走代理,",
@@ -128,14 +124,12 @@
         "只有下面 proxy_domains 名单内的域名经过代理,其余一律直连——",
         "机构订阅多按 IP 授权,整段流量走代理反而会丢权限。"
       ],
-
       "proxy_domains": [],
       "_comment_proxy_domains": [
         "只有这些域名走上面的 proxy(按域名后缀匹配),其余全部直连。",
         "留空 = 全部直连(等于不用代理);填 [\"*\"] = 全部走代理。",
         "想让 IOP 走代理就把它列进来,示例: [\"iopscience.iop.org\", \"iop.org\"]"
       ],
-
       "proxy_autostart": {
         "_comment": [
           "可选:让 LiteratureHub 按需启动/关闭代理(无 GUI 内核,如 mihomo / clash core)。",
@@ -153,7 +147,12 @@
         ],
         "exe": null,
         "_comment_exe": "示例: \"tools/mihomo/mihomo-windows-amd64.exe\"(相对库根)或绝对路径",
-        "args": ["-d", "tools/mihomo", "-f", "tools/mihomo/config.yaml"],
+        "args": [
+          "-d",
+          "tools/mihomo",
+          "-f",
+          "tools/mihomo/config.yaml"
+        ],
         "_comment_args": "传给内核的参数;mihomo 与 clash core 都是 -d <目录> -f <配置>",
         "port": 7890,
         "_comment_port": "代理端口,必须与上面 proxy 里写的一致",
@@ -162,27 +161,23 @@
         "start_timeout": 25,
         "_comment_start_timeout": "等待端口就绪的秒数"
       },
-
       "unobtainable_domains": [],
       "_comment_unobtainable_domains": "人工标记为「拿不到 PDF」的出版商域名(按域名后缀匹配)。命中后不下载、不算 unsupported_publisher,批次里记为 publisher_blocked。示例: [\"some-publisher.com\"]",
-
       "doi_url_overrides": {},
       "_comment_doi_url_overrides": "DOI 前缀 -> 站点 URL 模板({doi} 会替换成完整 DOI)。用于 doi.org 记录损坏、但期刊自家站点能打开的情形。示例: {\"10.7527/\": \"https://hkxb.buaa.edu.cn/CN/{doi}\"}",
-
       "domain_gate": true,
       "_comment_domain_gate": "true=每个出版商首次遇到时暂停等人工确认;false=不拦首访,只在检测到 Cloudflare/Imperva/hCaptcha 等人机验证时才暂停"
     }
   },
-
   "_关于PDF获取链路": [
     "取 PDF 的方式叫「获取链路」,可插拔(见 lithub/acquire/):内置三条——",
     "  multisource 多源下载(开放获取 Unpaywall/OpenAlex 优先,拿不到再 Sci-Hub,纯 HTTP)、",
     "  multisource_module 多源下载(literature_downloader 原模块的 MultiSourceDownloader,原样调用)、",
     "  cdp 浏览器下载(按出版商插件走,见 lithub/connectors/cdp_publishers/,已内置 29 家)。",
-    "先走哪条在页面的「获取链路」下拉框里选;新增一条链路 = 照 lithub/acquire/chains/_template.py",
+    "先走哪条在app 窗口的「获取链路」下拉框里选;新增一条链路 = 照 lithub/acquire/chains/_template.py",
     "  写一个文件,放进 lithub/acquire/chains/ 或数据根下的 extensions/acquire/,详见 lithub/acquire/base.py。",
     "链路里凡是「做 / 不做」的取舍(用哪些来源、超时与重试、读不读环境代理、要不要自动启动 VPN)",
-    "  都要声明成开关,出现在页面的『⚙ 设置』窗口里,由用户决定;没声明的读不到,所以写不死。",
+    "  都要声明成开关,出现在app 窗口的『⚙ 设置』窗口里,由用户决定;没声明的读不到,所以写不死。",
     "多源下载的默认行为 = literature_downloader 原模块原本的行为:沿用环境代理、自动检测本机代理、",
     "  检测不到代理时自动启动 D:/mihomo/mihomo.exe(启动后不自动关)。不想这样就在『⚙ 设置 →",
     "  多源下载 · 代理与 VPN』里关掉——启用还是禁用由你决定,程序没有替你关。",

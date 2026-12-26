@@ -1,28 +1,22 @@
 """Desktop entry point: everything start.bat does, as one program.
 
-    python -m lithub.desktop            # from source
+    python -m lithub desktop [--ui app|none] [--no-browser] [--selftest] [--data-root DIR]
+    python -m lithub.desktop ...        # legacy module entry (kept)
     LiteratureHub.exe                   # the frozen Windows build
 
-Same order as start.bat: drop any shell proxy -> load the config (first use
-copies the shipped template to config/config.local.json) -> already running?
-just attach -> create the db, import the default root if configured -> serve
--> open the interface once it answers.
+Order: drop any shell proxy -> load config (first use copies the shipped
+template to config/config.local.json) -> already running? just attach ->
+take the single write lease + create the AppContext -> first-run import ->
+serve -> open the interface.
 
-Which interface is a switch (「启动后打开哪个界面」, app.ui) - the user decides:
+Which interface is a command line choice (no config switch):
 
-    app       the desktop window (lithub/app/, PySide6). The service runs in a
-              background thread and the window is the main thread: closing the
-              window stops the service and ends the program.
-    browser   the page at http://host:port/ in the browser (the original way).
-    none      serve only (--no-browser / --ui none).
+    app       the desktop window (lithub/app/, PySide6). The service runs in
+              a background thread and the window is the main thread.
+    none      serve only (--no-browser is a compatibility alias).
 
-`--ui app|browser|none` overrides the setting for one launch. When the
-service was already started by someone else, the window just attaches to it
-and closing it leaves that server running.
-
-The console window is the on/off switch, exactly like the server window
-start.bat opens: close it (or press Ctrl+C, or use 关闭后台服务 in the
-interface) to stop.
+The HTML browser page has been removed; there is no browser fallback when
+PySide6 is unavailable (the reason is printed and the command exits 1).
 """
 from __future__ import annotations
 
@@ -32,28 +26,28 @@ import sys
 import threading
 import time
 import urllib.request
-import webbrowser
 from pathlib import Path
 
 #: never hand the service a machine/IDE proxy - the rule start.bat opens with.
-#: requests reads HTTP(S)_PROXY: MinerU (domestic) gets its connection reset
-#: through a foreign exit, and publisher requests lose institutional-IP access.
 _PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                "http_proxy", "https_proxy", "all_proxy")
 
-#: how long the browser opener keeps polling the service before giving up
-_READY_TRIES = 150          # x 2s
-
-#: how long to let the service's own shutdown sequence finish once the window has asked for
-#: it (POST /api/shutdown: 1.5 s, then a Chrome sweep with a 25 s timeout, then it exits)
+#: how long to let the service's own shutdown sequence finish once the window
+#: has asked for it (POST /api/shutdown: 1.5 s, then a Chrome sweep with a
+#: 25 s timeout, then it exits)
 _SHUTDOWN_WAIT = 35.0
 
-#: what to open once the service answers (see the module docstring)
-UI_CHOICES = ("app", "browser", "none")
+#: interfaces that still exist (app window or serve-only)
+UI_CHOICES = ("app", "none")
+
+#: public health endpoint used for liveness probes (no token required)
+_HEALTH_PATH = "/api/v1/health"
 
 
 def _drop_proxy_env() -> list[str]:
     """Clear the proxy variables; returns the ones that were set."""
+    from .proxy_env import capture
+    capture()
     cleared = []
     for name in _PROXY_VARS:
         if os.environ.get(name):
@@ -64,27 +58,81 @@ def _drop_proxy_env() -> list[str]:
 
 def _opener():
     # the loopback probe must never be routed through a proxy either
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 def alive(base_url: str) -> bool:
     """Is a LiteratureHub service already answering on this address?"""
     try:
-        with _opener().open(f"{base_url}/api/version", timeout=2) as r:
+        with _opener().open(f"{base_url}{_HEALTH_PATH}", timeout=2) as r:
             return r.status == 200
     except Exception:
         return False
 
 
-def bootstrap(cfg) -> int:
-    """First-run step: the database is created by opening it, and the default
-    literature root (library.default_root) is imported once, while the db is
-    still empty. A no-op on every later start."""
-    from .db import Database
+def service_info(base_url: str) -> dict | None:
+    """Read the public health identity without sending a bearer token."""
+    try:
+        with _opener().open(f"{base_url}{_HEALTH_PATH}", timeout=2) as r:
+            if r.status != 200:
+                return None
+            import json
+            data = json.loads(r.read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _service_identity_matches(base_url: str, root: Path) -> bool:
+    from .config import Config
+    from .core.libraries import path_key
+    from .core.lock import read_lock_info, probe_lock
+    from .versions import API_PROTOCOL_VERSION
+    info = service_info(base_url)
+    if not info or info.get("service") != "LiteratureHub":
+        return False
+    holder = read_lock_info(root) or {}
+    return bool(info.get("status") == "ok"
+                and info.get("protocol") == API_PROTOCOL_VERSION
+                and info.get("root_key") == path_key(root)
+                and info.get("db_key") == path_key(Config.load(root, write_local=False).db_path())
+                and holder.get("boot_id") and holder["boot_id"] == info.get("boot_id")
+                and probe_lock(root).get("held") is True)
+
+
+def _load_desktop_token(root: Path | None) -> str:
+    """Read the desktop_owner token from the DPAPI credential file (if any)."""
+    try:
+        from .auth.owner import load_owner_credentials
+        cred = load_owner_credentials(root) if root is not None else None
+        return cred.token("desktop_owner") if cred is not None else ""
+    except Exception:
+        return ""
+
+
+def bootstrap(cfg, ctx=None) -> int:
+    """First-run step: create the database and import the default literature
+    root (library.default_root) once while the db is still empty.  Uses the
+    AppContext's single Database (never opens a second one)."""
+    from .core.bootstrap import bootstrap as core_bootstrap
+    from .core.bootstrap import current_context
     from .importer import import_root
 
-    db = Database(cfg.db_path())
+    own = False
+    if ctx is None:
+        cur = current_context()
+        if cur is not None and not cur.closed and \
+                Path(cur.cfg.root).resolve() == Path(cfg.root).resolve():
+            ctx = cur
+        else:
+            ctx = core_bootstrap(cfg.root, mode="write", command="first-run",
+                                 activate=False, allow_real_data=True)
+            own = True
     try:
+        db = ctx.db
         stats = db.stats()
         if stats["papers"]:
             print(f"[first-run] db ready: {stats['papers']} papers, "
@@ -106,22 +154,8 @@ def bootstrap(cfg) -> int:
               f"{len(report.errors)} errors")
         return 0
     finally:
-        db.close()
-
-
-def _open_browser(base: str, quiet: bool) -> None:
-    if not quiet:
-        webbrowser.open(f"{base}/")
-
-
-def _ui_choice(cfg, override: str | None = None) -> str:
-    """Which interface to open: a command-line choice beats the setting
-    (「启动后打开哪个界面」), a bad value in the config falls back to app."""
-    from . import settings
-
-    if override:
-        return override
-    return str(settings.value(cfg, settings.builtin("app.ui")) or "app")
+        if own:
+            ctx.close()
 
 
 def _gui_available() -> tuple[bool, str]:
@@ -136,41 +170,23 @@ def _gui_available() -> tuple[bool, str]:
         return False, f"{type(e).__name__}: {e}"
 
 
-def _ask_browser_fallback(reason: str) -> bool:
-    """The app window cannot open. Say why and how to fix it, then ask whether
-    to use the browser page this once - that is the user's call, not ours.
-    Without an interactive terminal nobody can answer, so the browser page it
-    is, with a loud warning."""
-    print(f"[WARN] 打不开 app 窗口: {reason}")
-    print("       修复:pip install -r requirements.txt(缺 PySide6-Essentials),或把"
-          "「⚙ 设置 → 界面 → 启动后打开哪个界面」改成浏览器页面。")
-    if sys.stdin is None or not sys.stdin.isatty():
-        print("[WARN] 这不是交互终端,没人能回答——这一次改用浏览器页面打开")
-        return True
-    try:
-        answer = input("这一次改用浏览器页面打开吗?([Y]/n) ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return False
-    return answer in ("", "y", "yes", "是")
-
-
-def open_app_window(base: str, owns_service: bool) -> tuple[int, bool]:
+def open_app_window(base: str, owns_service: bool,
+                    token: str | None = None, root=None) -> tuple[int, bool]:
     """The desktop window (lithub/app/). With our own service behind it the
     window is the on/off switch; attached to somebody else's it is just a window.
     -> (exit code, whether the window asked ITS service to stop on the way out)."""
     from .app.gui import run_app
 
-    return run_app(base=base, owns_service=owns_service)
+    return run_app(base=base, owns_service=owns_service, token=token, root=root)
 
 
 def selftest(cfg) -> int:
-    """Check the installation without starting the server - what to ask for
-    when the exe does not work on someone's machine (`LiteratureHub.exe
-    --selftest`). -> 0 when every component is usable."""
+    """Check the installation without starting the server (`--selftest`).
+    -> 0 when every component is usable."""
     import platform
-    import sqlite3
 
     from .config import default_root, frozen
+    from .db import sqlite_selftest
 
     failed = []
 
@@ -185,10 +201,8 @@ def selftest(cfg) -> int:
           f"{', frozen build' if frozen() else ', from source'})")
 
     try:
-        con = sqlite3.connect(":memory:")
-        con.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='trigram')")
-        con.close()
-        report("sqlite", True, f"{sqlite3.sqlite_version}, FTS5 with trigram tokenizer")
+        ver = sqlite_selftest()
+        report("sqlite", True, f"{ver}, FTS5 with trigram tokenizer")
     except Exception as e:
         report("sqlite", False, f"{type(e).__name__}: {e}")
 
@@ -218,21 +232,12 @@ def selftest(cfg) -> int:
         import websocket  # noqa: F401
         # module attributes, not importlib.metadata: a frozen exe carries no
         # package metadata, so version() would report a working install as broken
-        report("web", True, f"fastapi {fastapi.__version__}, "
+        report("api", True, f"fastapi {fastapi.__version__}, "
                             f"uvicorn {uvicorn.__version__}, "
                             f"pydantic {pydantic.VERSION}")
     except Exception as e:
-        report("web", False, f"{type(e).__name__}: {e}")
+        report("api", False, f"{type(e).__name__}: {e}")
 
-    try:
-        import lithub.main as m
-        report("app", (m.WEB_DIR / "index.html").is_file(), f"frontend at {m.WEB_DIR}")
-    except Exception as e:
-        report("app", False, f"{type(e).__name__}: {e}")
-
-    # the desktop window: only a failure when the interface is set to it
-    # (with the browser page selected it is an optional extra, reported as --)
-    ui = _ui_choice(cfg)
     try:
         from .app import qtsetup
         worked_around = qtsetup.ensure()
@@ -243,7 +248,7 @@ def selftest(cfg) -> int:
         # could NOT be put right (a runtime file that did not load): never silently skipped
         copies = qtsetup.runtime_copies_next_to_python()
         missed = qtsetup.unloaded_runtime()
-        ahead = qtsetup.shadowed_runtime()      # not older than PySide6's, or ensure() had refused above
+        ahead = qtsetup.shadowed_runtime()
         if copies or missed or ahead:
             by_place: dict[tuple[str, str], list[str]] = {}
             for name, path, version in copies:
@@ -258,10 +263,9 @@ def selftest(cfg) -> int:
             detail += f"  (预加载了系统 ICU {', '.join(worked_around)}:环境里有旧副本抢在前面)"
         report("gui", True, detail)
     except Exception as e:
-        report("gui", ui != "app",
-               f"{type(e).__name__}: {e}" + ("" if ui != "app" else "  <- 界面设的是 app 窗口"))
+        report("gui", False, f"{type(e).__name__}: {e}")
 
-    root = default_root()
+    root = Path(getattr(cfg, "root", None) or default_root())
     try:
         probe = root / ".write-test"
         probe.write_text("", encoding="utf-8")
@@ -313,8 +317,11 @@ def _serve_in_thread(app, host: str, port: int):
     """uvicorn in a background thread so the main thread is free for the window.
     uvicorn only installs signal handlers in the main thread, so this is safe."""
     import uvicorn
+    from .logging_utils import uvicorn_log_config
 
-    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
+    server = uvicorn.Server(uvicorn.Config(
+        app, host=host, port=port, log_level="info",
+        log_config=uvicorn_log_config("info")))
     thread = threading.Thread(target=server.run, daemon=True, name="uvicorn")
     thread.start()
     return server, thread
@@ -332,24 +339,41 @@ def _wait_for_service(server, thread, base: str, timeout: float) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        from .logging_utils import install_log_redaction
+        install_log_redaction()
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(
         prog="LiteratureHub",
         description="本地文献管理系统。关闭 app 窗口或这个控制台(或界面里的「关闭后台服务」)即停止。")
     ap.add_argument("--no-browser", action="store_true",
-                    help="open nothing once the service is up (same as --ui none)")
-    ap.add_argument("--ui", choices=UI_CHOICES, default=None,
-                    help="what to open once the service answers: app window (default), "
-                         "the browser page, or none. Overrides the "
-                         "「启动后打开哪个界面」setting for this launch only")
+                    help="兼容旧参数:只起服务、不打开界面(等同 --ui none)")
+    ap.add_argument("--ui", default=None,
+                    help="启动后打开什么:app(默认)=桌面 app 窗口; none=只起服务")
+    ap.add_argument("--choose-library", action="store_true", help="启动时列出本机文献库")
+    ap.add_argument("--data-root", default=None,
+                    help="数据根目录(默认: 程序所在目录/项目根; 用于隔离的数据副本)")
     ap.add_argument("--selftest", action="store_true",
-                    help="check the installation (SQLite, PDF library, web stack, frontend, "
+                    help="check the installation (SQLite, PDF library, API stack, "
                          "desktop window, browser, data folder, port) and exit")
-    a = ap.parse_args(argv)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code or 0)
+    if a.ui not in (None, "app", "none"):
+        print(f"[ERROR] HTML 前端已移除，--ui 只支持 app|none"
+              f"(收到 {a.ui!r});只起服务请用 --ui none 或 --no-browser。",
+              file=sys.stderr, flush=True)
+        return 2
 
     try:
         # line-buffered: with stdout redirected to a pipe or file, every line arrives at once
-        # (a block-buffered [ERROR] or self-test report is lost when the process dies)
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+    except Exception:
+        pass
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", line_buffering=True)
     except Exception:
         pass
     if os.name == "nt":
@@ -363,97 +387,154 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ignoring shell proxy variables: {', '.join(dropped)}")
 
     from .config import Config, default_root
-    root = default_root()
-    os.chdir(root)          # same as start.bat's `cd /d "%~dp0"`
-    # first use: creates config/config.local.json from the shipped template
-    cfg = Config.load()
+    from .core import bootstrap as core_bootstrap
+    from .core.lock import LockError, LockHeldError
+
+    from .core import libraries
+    from .config import frozen
+    root = Path(a.data_root).resolve() if a.data_root else default_root()
+    ui = a.ui or ("none" if a.no_browser else "app")
+    interactive = ui == "app" and not a.selftest
+    installed = frozen() and (Path(sys.executable).parent / "installed.flag").is_file()
+    portable_new = frozen() and not installed and not (root / "data").exists()
+    selection = (installed or a.choose_library or portable_new) and not a.data_root and interactive
+    if selection and (a.choose_library or not libraries.auto_open(root)):
+        from .app.ui.welcome import choose
+        root = choose(libraries.home() / "Libraries" / "我的文献库")
+        if root is None:
+            return 0
+    try:
+        if not root.exists():
+            root.mkdir(parents=True, exist_ok=True)
+        os.chdir(root)          # same as start.bat's `cd /d "%~dp0"`
+    except OSError as e:
+        print(f"[ERROR] 数据根目录不可用 {root}: {e}", file=sys.stderr)
+        return 1
     if a.selftest:
+        # first use creates config/config.local.json (no DB / no lock created)
+        try:
+            cfg = Config.load(root)
+        except Exception as e:
+            print(f"[ERROR] {type(e).__name__}: {e}", file=sys.stderr)
+            return 1
         return selftest(cfg)
-    host = str(cfg.get("app.host", "127.0.0.1"))
-    port = int(cfg.get("app.port", 8765) or 8765)
+
+    try:
+        cfg0 = Config.load(root, write_local=False)
+    except Exception as e:
+        print(f"[ERROR] 配置读取失败: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    host = str(cfg0.get("app.host", "127.0.0.1"))
+    port = int(cfg0.get("app.port", 8765) or 8765)
     base = f"http://{host}:{port}"
-    # --no-browser keeps its old meaning (open nothing); an explicit --ui wins
-    ui = _ui_choice(cfg, a.ui or ("none" if a.no_browser else None))
-    interface = {"app": f"app 窗口(浏览器页面也在 {base}/)",
-                 "browser": f"浏览器页面 {base}/",
-                 "none": "只起服务,不打开界面"}[ui]
+    ui = a.ui or ("none" if a.no_browser else "app")
+    interface = {"app": "app 窗口", "none": "只起服务,不打开界面"}[ui]
     print("=== LiteratureHub ===")
     print(f"data folder : {root}")
-    print(f"config file : {root / 'config' / 'config.local.json'}")
-    print(f"server      : {base}/")
+    print(f"config file : {libraries.profile(root) / 'config' / 'config.local.json'}")
+    print(f"server      : {base} (API: {base}/api/v1)")
     print(f"interface   : {interface}")
     print("stop        : close the app window / this console, or use 关闭后台服务 in the interface")
 
     if alive(base):
+        if not _service_identity_matches(base, root):
+            print("[ERROR] 该端口已有 LiteratureHub 服务，但不是当前文献库，"
+                  "为避免把凭据发给错误实例，已停止附着。", file=sys.stderr)
+            return 3
         print("server already running")
         if ui == "app":
             print("attaching the app window to it - closing the window leaves that server running")
-            return open_app_window(base, owns_service=False)[0]
-        _open_browser(base, ui != "browser")
+            if selection:
+                libraries.remember(root)
+            return open_app_window(base, owns_service=False,
+                                   token=_load_desktop_token(root), root=root)[0]
         return 0
 
-    bootstrap(cfg)
+    if cfg0.db_path().is_file() and cfg0.db_path().stat().st_size:
+        state = libraries.inspect_library(root)
+        if not state["ok"] or state.get("needs_migration"):
+            if not interactive:
+                print("文献库需要检查或升级，请先使用 migrate --check。", file=sys.stderr)
+                return 4
+            from .app.ui.welcome import review
+            if not review(root, state):
+                if selection:
+                    libraries.forget_selection()
+                    return 0
+                return 4
+    try:
+        ctx = core_bootstrap.bootstrap(root, mode="write", command="desktop",
+                                       allow_real_data=True)
+    except LockHeldError as e:
+        print(f"[ERROR] 无法取得写锁: {e}", file=sys.stderr)
+        print("        (另一个 LiteratureHub 进程正在使用这份数据；查看 data/.lithub.lock 可确认持有者)",
+              file=sys.stderr)
+        return 3
+    except LockError as e:
+        print(f"[ERROR] 写锁不可用: {type(e).__name__}: {e}", file=sys.stderr)
+        return 3
+    except Exception as e:
+        print(f"[ERROR] 启动失败: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    try:
+        if selection:
+            libraries.remember(root)
+        rc = bootstrap(ctx.cfg, ctx=ctx)
+        if rc:
+            return rc
+        if ui == "none":
+            import uvicorn
+            from .main import app
+            try:
+                uvicorn.run(app, host=host, port=port, log_level="info")
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+                return code
+            return 0
 
-    if ui == "app":
         ok, reason = _gui_available()
         if not ok:
-            if not _ask_browser_fallback(reason):
-                return 1
-            ui = "browser"
+            print(f"[ERROR] 打不开 app 窗口: {reason}", file=sys.stderr)
+            print("        修复:pip install -r requirements.txt(需要 PySide6-Essentials)。",
+                  file=sys.stderr)
+            print("        HTML 前端已移除,不会回退浏览器;只起服务可用 --ui none 或 --no-browser。",
+                  file=sys.stderr)
+            return 1
 
-    if ui != "app":
-        # lithub.main loads the config and opens the database at import, so the
-        # cwd, the environment and the first-run step must all be done by now.
-        import uvicorn
         from .main import app
-
-        opener = _opener()
-
-        def _when_ready() -> None:
-            for _ in range(_READY_TRIES):
-                try:
-                    with opener.open(f"{base}/api/version", timeout=2):
-                        _open_browser(base, ui != "browser")
-                        return
-                except Exception:
-                    time.sleep(2)
-            print("[WARN] the server did not answer in time - "
-                  "open the address above by hand")
-
-        threading.Thread(target=_when_ready, daemon=True).start()
-        uvicorn.run(app, host=host, port=port, log_level="info")
-        return 0
-
-    # app window: the service in a background thread, the window on the main thread.
-    # lithub.main loads the config and opens the database at import, so the cwd,
-    # the environment and the first-run step must all be done by now.
-    from .main import app
-
-    server, thread = _serve_in_thread(app, host, port)
-    if not _wait_for_service(server, thread, base, 60):
-        print(f"[ERROR] the server could not start on {base} - the port may be taken "
-              "by another program, or config/config.local.json is not valid JSON.")
-        return 1
-    code, shutdown_sent = open_app_window(base, owns_service=True)
-    # The window's close already asked the service to stop (POST /api/shutdown): that request
-    # cancels the batches, closes the dedicated Chrome and then ends this process itself. Give
-    # it time to finish all of that - returning now would cut the sequence off and leave the
-    # browser window open. The backstop below is for when the request never got through, or
-    # the sequence did not complete.
-    end = time.time() + _SHUTDOWN_WAIT
-    while shutdown_sent and thread.is_alive() and time.time() < end:
-        thread.join(timeout=0.25)
-    if thread.is_alive():
-        print("[WARN] " + ("the service did not finish its shutdown in time"
-                           if shutdown_sent else "the window closed without stopping the service")
-              + " - stopping it now")
-        server.should_exit = True
-        thread.join(timeout=8)
+        server, thread = _serve_in_thread(app, host, port)
+        if not _wait_for_service(server, thread, base, 60) or not _service_identity_matches(base, root):
+            print(f"[ERROR] the server could not start on {base} - the port may be taken "
+                  "by another program, or config/config.local.json is not valid JSON.",
+                  file=sys.stderr)
+            try:
+                server.should_exit = True
+                thread.join(timeout=5)
+            except Exception:
+                pass
+            return 1
+        token = ctx.owner.token("desktop_owner") if ctx.owner is not None else ""
+        code, shutdown_sent = open_app_window(base, owns_service=True, token=token, root=root)
+        # The window's close already asked the service to stop (POST /api/shutdown):
+        # give it time to finish (cancel batches, close Chrome, close the DB and
+        # release the write lock) before returning.
+        end = time.time() + _SHUTDOWN_WAIT
+        while shutdown_sent and thread.is_alive() and time.time() < end:
+            thread.join(timeout=0.25)
         if thread.is_alive():
-            print("[WARN] the server did not stop - exiting anyway "
-                  "(the database lock is released with the process)")
-            os._exit(code)
-    return code
+            print("[WARN] " + ("the service did not finish its shutdown in time"
+                               if shutdown_sent else "the window closed without stopping the service")
+                  + " - stopping it now", flush=True)
+            server.should_exit = True
+            thread.join(timeout=8)
+            if thread.is_alive():
+                print("[WARN] the server did not stop - releasing the lock and exiting anyway",
+                      flush=True)
+                ctx.close()
+                os._exit(code)
+        return code
+    finally:
+        ctx.close()
 
 
 def run() -> int:

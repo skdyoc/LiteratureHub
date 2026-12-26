@@ -260,13 +260,23 @@ class MineruClient:
     # ---- pdf -> zip ------------------------------------------------------
 
     def _convert_to_zip(self, pdf_path: Path, out_dir: Path,
-                        timeout_s: int, interval: int) -> Path:
-        """One uploaded file -> its result zip on disk."""
+                        timeout_s: int, interval: int,
+                        tick=None) -> Path:
+        """One uploaded file -> its result zip on disk.
+
+        ``tick`` (optional) is called before submit and on every poll so the
+        task worker can observe cancellation / lost-lease checkpoints; an
+        exception raised by ``tick`` aborts the conversion.
+        """
+        if tick is not None:
+            tick()
         info = self.submit(pdf_path)
         batch = info["batch_id"]
         deadline = time.time() + timeout_s
         last = "?"
         while time.time() < deadline:
+            if tick is not None:
+                tick()
             st = self.poll(batch)
             last = st["state"]
             if st["state"] in _DONE_STATES and st["zip_url"]:
@@ -327,7 +337,8 @@ class MineruClient:
         return mds[0].read_text(encoding="utf-8", errors="replace"), images
 
     def _convert_parts(self, pdf_path: Path, parts: list[tuple[Path, int, int]],
-                       out_dir: Path, timeout_s: int, interval: int) -> Path:
+                       out_dir: Path, timeout_s: int, interval: int,
+                       tick=None) -> Path:
         """Convert every part and rebuild a single MinerU-shaped zip.
 
         The merged archive keeps the layout `_land_mineru` expects (`full.md`
@@ -339,8 +350,14 @@ class MineruClient:
         try:
             texts, images = [], []
             for idx, (part_pdf, first, last) in enumerate(parts, start=1):
-                zip_path = self._convert_to_zip(part_pdf, out_dir,
-                                                timeout_s, interval)
+                if tick is not None:
+                    tick()
+                    zip_path = self._convert_to_zip(part_pdf, out_dir,
+                                                    timeout_s, interval,
+                                                    tick=tick)
+                else:
+                    zip_path = self._convert_to_zip(part_pdf, out_dir,
+                                                    timeout_s, interval)
                 with tempfile.TemporaryDirectory() as td:
                     text, part_images = self._read_part(zip_path, Path(td))
                     for img in part_images:
@@ -365,18 +382,23 @@ class MineruClient:
 
     def wait_and_download(self, pdf_path: Path, out_dir: Path,
                           timeout_s: int = 1500, interval: int = 10,
-                          title: str | None = None) -> Path:
+                          title: str | None = None, tick=None) -> Path:
         """Convert one pdf and return the resulting zip (MinerU-shaped).
 
         Documents over the page ceiling are narrowed to their own section
         (when the outline names it) or split, then merged; `timeout_s`
-        applies per uploaded part."""
+        applies per uploaded part.  Optional ``tick`` is a cancellation /
+        checkpoint callback (see ``_convert_to_zip``)."""
         parts = self._split_plan(pdf_path, out_dir, title)
         if not parts:
-            return self._convert_to_zip(pdf_path, out_dir, timeout_s, interval)
+            if tick is None:
+                return self._convert_to_zip(pdf_path, out_dir, timeout_s,
+                                            interval)
+            return self._convert_to_zip(pdf_path, out_dir, timeout_s, interval,
+                                        tick=tick)
         try:
             return self._convert_parts(pdf_path, parts, out_dir,
-                                       timeout_s, interval)
+                                       timeout_s, interval, tick=tick)
         finally:
             for part_pdf, _first, _last in parts:
                 try:

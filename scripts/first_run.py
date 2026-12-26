@@ -1,6 +1,9 @@
 """First-run bootstrap: create the database and (optionally) import the
-default literature root configured as library.default_root. Called by
-start.bat before the server starts; a no-op when the db already has papers.
+default literature root configured as library.default_root. A no-op when the
+db already has papers.
+
+Thin wrapper around the shared AppContext (lithub.core.bootstrap) and
+lithub.desktop.bootstrap (first-run import).
 
 Usage: python scripts/first_run.py
 """
@@ -16,12 +19,18 @@ try:
 except Exception:
     pass
 
-from lithub.config import Config  # noqa: E402
-from lithub.desktop import bootstrap  # noqa: E402
-
 
 def main() -> int:
-    return bootstrap(Config.load())
+    from lithub.config import default_root
+    from lithub.core.bootstrap import bootstrap as core_bootstrap
+    from lithub.desktop import bootstrap as first_run_import
+
+    ctx = core_bootstrap(default_root(), mode="write", command="first_run",
+                         activate=False, allow_real_data=True)
+    try:
+        return first_run_import(ctx.cfg, ctx=ctx)
+    finally:
+        ctx.close()
 
 
 if __name__ == "__main__":

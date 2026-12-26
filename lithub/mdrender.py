@@ -25,7 +25,7 @@ ALLOWED_TAGS = {
 }
 VOID_TAGS = {"br", "hr", "img", "col"}
 
-_IMAGE_SRC_RE = re.compile(r"^images/[A-Za-z0-9][A-Za-z0-9._\-]*$")
+_IMAGE_SRC_RE = re.compile(r"^images/[^/\\\x00-\x1f\x7f<>:\"|?*]+$")
 _HREF_RE = re.compile(r"^(https?://[^<>\"'\s]+|#[^<>\"'\s]*|[/?][^<>\"'\s]*)$")
 
 

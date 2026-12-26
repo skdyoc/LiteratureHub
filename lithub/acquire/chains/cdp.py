@@ -44,9 +44,19 @@ class Chain(AcquireChain):
                            "Chrome / Edge,请把 connectors.cdp.chrome_path 改成实际路径")
         return True, f"配置的浏览器路径不存在,将改用 {fallback}"
 
-    def run_batch(self, paper_ids: list[int], ui: str | None = None) -> dict:
-        """启动一个 CDP 批次。`ui` 是发起页面的前端版本号——CDP 批次靠它拒绝
-        显示不出任务面板的旧页面,原样转交即可。"""
+    def run_batch(self, paper_ids: list[int],
+                  idempotency_key: str | None = None,
+                  created_by: str = "api") -> dict:
+        """启动一个 CDP 批次(整批语义与规则都在 main._start_cdp_batch)。"""
         # 延迟导入:main 在路由里才用到链路注册表,模块顶层互相导入会成环
         from ... import main as m
-        return m._start_cdp_batch([int(p) for p in paper_ids], ui)
+        ids = [int(p) for p in paper_ids]
+        kwargs = {}
+        if idempotency_key is not None:
+            kwargs["idempotency_key"] = idempotency_key
+        if created_by != "api":
+            kwargs["created_by"] = created_by
+        if not kwargs:
+            # 保持旧调用形状:测试/外部适配器常把 _start_cdp_batch 换成单参数函数
+            return m._start_cdp_batch(ids)
+        return m._start_cdp_batch(ids, **kwargs)

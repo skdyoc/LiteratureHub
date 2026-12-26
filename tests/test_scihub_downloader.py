@@ -111,6 +111,18 @@ def test_direct_single_round_is_an_option(tmp_path):
     assert len(calls) == 2                       # 直连没有代理可换:只试一轮
 
 
+def test_verification_is_reported_without_following_an_ad_and_resets(tmp_path):
+    host = "https://mirror.test"
+    page = b'<title>Verification - Sci-Hub</title><iframe src="https://ads.invalid/start"></iframe>'
+    url = host + "/10.9999/x"
+    d, calls, _ = _downloader(tmp_path, {url: [_Resp(200, page), _Resp(200, PDF)]}, [host])
+    result = _download(d, max_retries=1)
+    assert not result.success and "人机验证" in result.error
+    assert calls == [url] and d.verification_hosts == {"mirror.test"}
+    assert _download(d, max_retries=1).success
+    assert not d.verification_hosts
+
+
 def test_by_default_a_not_found_page_does_not_stop_the_other_mirrors(tmp_path):
     """原模块:镜像说「没有」照旧问下一个——别的镜像可能「有」。"""
     a, b = "https://a.test", "https://b.test"

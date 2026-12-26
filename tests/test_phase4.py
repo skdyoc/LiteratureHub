@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from conftest import AIP_MD, make_paper
+from conftest import AIP_MD, make_paper, open_test_db
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -21,7 +21,7 @@ def _paper(client, folder_hint):
 def test_keep_suggestion_criteria():
     from lithub.db import Database
     import tempfile
-    db = Database(Path(tempfile.mkdtemp()) / "t.db")
+    db = open_test_db(Path(tempfile.mkdtemp()) / "t.db")
     complete = {"folder": "x/a", "pdf_status": "available",
                 "md_status": "available", "year": 2020}
     partial_new = {"folder": "x/b", "pdf_status": "available",
@@ -271,7 +271,7 @@ def test_first_run_bootstrap(tmp_path, monkeypatch):
     assert rc == 0
     cfg = Config.load()
     assert cfg.root == deploy.resolve()
-    db = Database(cfg.db_path())
+    db = open_test_db(cfg.db_path())
     assert db.stats()["papers"] == 1
     db.close()
     # second call is a no-op (papers present)

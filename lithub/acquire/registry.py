@@ -26,7 +26,7 @@ from typing import Any
 
 from .base import CHAIN, FRAMEWORK, AcquireChain
 
-#: NAME 的合法形式:它出现在 API 路径之外的 JSON、配置与页面记忆里
+#: NAME 的合法形式:它出现在 API 路径之外的 JSON、配置与界面记忆里
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 DEFAULT_EXTENSIONS_DIR = "extensions/acquire"
 
