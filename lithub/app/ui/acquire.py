@@ -114,8 +114,22 @@ class AcquireController:
             return
         # 发起前重扫一遍链路(只是读本地目录):热插拔目录里新放的链路马上可选,被拿走的也不会再被选中
         win.load_chains_now()
-        status = {r["id"]: r.get("pdf_status") for r in win.api.get(paths.PAPERS)}
-        todo = [i for i in ids if status.get(i) != "available"]
+        if any(c.get("server_plan") for c in win.chains):
+            todo = []
+            unchecked = 0
+            selected = list(dict.fromkeys(ids))
+            for start in range(0, len(selected), 500):
+                check = win.api.post("/api/v1/acquire/preflight/check",
+                                     {"paper_ids": selected[start:start + 500]})
+                todo.extend(check["eligible"])
+                unchecked += len(check.get("unchecked", []))
+            if unchecked:
+                self._toast(f"{unchecked} 篇已有附件暂时无法核验，请先进行文献库体检", True)
+                if not todo:
+                    return
+        else:
+            status = {r["id"]: r.get("pdf_status") for r in win.api.get(paths.PAPERS)}
+            todo = [i for i in ids if status.get(i) != "available"]
         if not todo:
             self._toast("所选文献均已有 PDF,无需获取")
             return

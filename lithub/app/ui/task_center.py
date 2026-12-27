@@ -1,5 +1,6 @@
 """Read the same durable tasks as the CLI. Closing this view never cancels work."""
 import json
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from PySide6 import QtCore as C, QtGui, QtWidgets as W
@@ -18,6 +19,20 @@ RETRYABLE_TYPES = {"acquire_plan", "acquire", "convert_md", "cdp_batch", "acquir
 RETRYABLE_ITEMS = {"failed", "interrupted", "cancelled", "expired", "queued"}
 
 
+DISPOSITIONS = dict(downloaded="新增全文", existing="已有全文", blocked="未发起",
+                    failed="失败", skipped="已跳过", cancelled="已取消")
+STALL_SECONDS = 120
+
+
+def timestamp(value):
+    return datetime.fromisoformat((value or "").replace("Z", "+00:00"))
+
+
+def retryable(it):
+    return (it["status"] in RETRYABLE_ITEMS and it.get("outcome") != "skipped_by_user"
+            and (it.get("result") or {}).get("disposition") not in {"skipped", "existing", "downloaded"})
+
+
 class TaskCenter(W.QDialog):
     def __init__(self, api, parent=None):
         super().__init__(parent)
@@ -32,13 +47,13 @@ class TaskCenter(W.QDialog):
         self._displayed_mode = None
         self._finished = False
         self.setWindowTitle("任务中心 · LiteratureHub")
-        self.resize(1050, 660)
+        self.resize(1190, 745)
         self.setStyleSheet("""
         QDialog,QListWidget,QTextBrowser,QTreeWidget{background:white;color:#153143}
         QListWidget,QTextBrowser,QTreeWidget{border:1px solid #e2eaec;border-radius:6px;outline:none}
-        QListWidget::item,QTreeWidget::item{padding:12px 6px;border-bottom:1px solid #eef2f3}
+        QListWidget::item,QTreeWidget::item{padding:8px 5px;border-bottom:1px solid #eef2f3}
         QListWidget::item:selected,QTreeWidget::item:selected{background:#e6f5f0;color:#066e62}
-        QHeaderView::section{background:#f6f9f9;color:#536877;padding:9px;border:none}
+        QHeaderView::section{background:#f6f9f9;color:#536877;padding:7px 5px;border:none}
         QProgressBar{background:#e3eaed;border:0;border-radius:3px;max-height:6px}
         QProgressBar::chunk{background:#08776a;border-radius:3px}
         """)
@@ -96,29 +111,64 @@ class TaskCenter(W.QDialog):
         self.list = W.QListWidget()
         self.list.setAccessibleName("任务列表")
         pane.addWidget(self.list)
+        content = W.QWidget()
+        column = W.QVBoxLayout(content)
+        column.setContentsMargins(6, 0, 0, 0)
+        filters = W.QHBoxLayout()
+        self.item_filter = W.QComboBox()
+        self.item_filter.setAccessibleName("筛选任务明细")
+        for label, mode in (("全部项目", "all"), ("需人工处理", "manual"),
+                            ("疑似停滞（2 分钟无进展）", "stalled"), ("有错误", "error")):
+            self.item_filter.addItem(label, mode)
+        filters.addWidget(self.item_filter)
+        self.item_count = W.QLabel()
+        filters.addWidget(self.item_count)
+        filters.addStretch()
+        self.retry_selected = theme.button("仅重试选中项", tip="按 Ctrl 或 Shift 多选，仅重试其中可重试的项目",
+                                           slot=lambda: self.retry(selected=True))
+        filters.addWidget(self.retry_selected)
+        column.addLayout(filters)
+        split = W.QSplitter(C.Qt.Vertical)
+        split.setChildrenCollapsible(False)
         self.table = W.QTreeWidget()
         self.table.setRootIsDecorated(False)
+        self.table.setUniformRowHeights(True)
+        self.table.setSelectionMode(W.QAbstractItemView.ExtendedSelection)
         self.table.setAccessibleName("任务明细")
-        self.table.setHeaderLabels(["文献 / 项目", "状态"])
+        self.table.setHeaderLabels(["文献 / 项目", "状态", "来源", "阶段", "耗时", "最近进展 / 下一步"])
         self.table.header().setStretchLastSection(False)
-        self.table.header().setSectionResizeMode(0, W.QHeaderView.Stretch)
-        self.table.setColumnWidth(1, 126)
-        pane.addWidget(self.table)
+        self.table.header().setMinimumSectionSize(76)
+        for i, width in enumerate((0, 95, 110, 126, 99, 0)):
+            if width:
+                self.table.setColumnWidth(i, width)
+            else:
+                self.table.header().setSectionResizeMode(i, W.QHeaderView.Stretch)
+        split.addWidget(self.table)
         detail = W.QWidget()
         col = W.QVBoxLayout(detail)
-        col.setContentsMargins(6, 0, 0, 0)
-        col.addWidget(theme.label("处理详情", "section-heading"))
-        self.details = W.QTextBrowser()
-        self.details.setAccessibleName("处理详情")
-        col.addWidget(self.details)
+        col.setContentsMargins(0, 0, 0, 0)
+        commands = W.QHBoxLayout()
+        commands.addWidget(theme.label("处理详情", "section-heading"))
+        commands.addStretch()
         self.actions = {}
         for key, label in (("continue", "已验证，继续"), ("retry", "重新尝试本篇"), ("skip_paper", "跳过本篇")):
             b = theme.button(label, slot=lambda k=key: self.decide(k))
-            col.addWidget(b)
+            commands.addWidget(b)
             self.actions[key] = b
-        pane.addWidget(detail)
-        pane.setSizes([220, 470, 310])
+        col.addLayout(commands)
+        self.details = W.QTextBrowser()
+        self.details.setAccessibleName("处理详情")
+        col.addWidget(self.details)
+        split.addWidget(detail)
+        split.setSizes([340, 145])
+        column.addWidget(split)
+        pane.addWidget(content)
+        pane.setSizes([220, 920])
+        pane.setStretchFactor(1, 1)
         root.addWidget(pane, 1)
+        self._rows = {}
+        self.item_filter.currentIndexChanged.connect(lambda *_: self.render(self.task))
+        self.table.itemSelectionChanged.connect(self.update_selection)
         self.list.currentRowChanged.connect(self.selection_changed)
         for button in self.findChildren(W.QPushButton):
             button.setAutoDefault(False)
@@ -203,10 +253,9 @@ class TaskCenter(W.QDialog):
                     status = STATUS.get(row["status"], row["status"])
                     if row.get("inspection_required") and row["status"] != "awaiting_user":
                         status += " · 需检查"
-                    from datetime import datetime
                     created = row.get("created_at") or ""
                     try:
-                        created = datetime.fromisoformat(created.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+                        created = timestamp(created).astimezone().strftime("%Y-%m-%d %H:%M")
                     except ValueError:
                         created = created[:16].replace("T", " ")
                     item = W.QListWidgetItem(f"{title}   #{row['id']}\n{status}   {created}")
@@ -243,22 +292,32 @@ class TaskCenter(W.QDialog):
         self.cancel_button.setEnabled(available and active and not self.task.get("cancel_requested"))
         self.retry_button.setEnabled(available and not active
             and self.task.get("task_type") in RETRYABLE_TYPES
-            and any(it["status"] in RETRYABLE_ITEMS and it.get("outcome") != "skipped_by_user"
-                    for it in self.task.get("items", [])))
+            and any(retryable(it) for it in self.task.get("items", [])))
+        self.update_selection()
         for button in self.actions.values():
             button.setEnabled(available)
 
+    def selected_ids(self):
+        return sorted(it["id"] for row in self.table.selectedItems()
+                      if not row.isHidden() and retryable(it := row.data(0, C.Qt.UserRole)))
+
+    def update_selection(self):
+        count = len(self.selected_ids())
+        self.retry_selected.setEnabled(self.retry_button.isEnabled() and count > 0)
+        self.retry_selected.setText(f"仅重试选中项（{count}）" if count else "仅重试选中项")
+
     def render(self, task):
-        same_task = bool(task) and self.task.get("id") == task["id"]
+        same_task = bool(task) and self.task.get("id") == task.get("id")
         current = self.table.currentItem() if same_task else None
-        keep = current.data(0, C.Qt.UserRole)["id"] if current else None
         scroll = self.table.verticalScrollBar().value() if same_task else 0
         self.task = task
         items = task.get("items", [])
         if task.get("status") == "cancelled":
             # Older plans left untouched batches queued even after cancellation.
             items = [dict(it, status="cancelled") if it["status"] in ACTIVE else it for it in items]
-        good = sum(it["status"] == "succeeded" for it in items)
+        good = sum(it["status"] == "succeeded"
+                   and (it.get("result") or {}).get("disposition") not in {"existing", "skipped"}
+                   and it.get("outcome") != "skipped_by_user" for it in items)
         done = sum(it["status"] not in ACTIVE for it in items)
         if task:
             status = STATUS.get(task["status"], task["status"])
@@ -272,8 +331,13 @@ class TaskCenter(W.QDialog):
                     status += f" · {waiting} 篇待换源"
                 if (task.get("state") or {}).get("source") == "multisource":
                     status = "多源下载" + status.removeprefix("进行中")
+            if task["task_type"] == "acquire_plan":
+                counts = Counter((it.get("result") or {}).get("disposition")
+                                 for it in items if it["status"] not in ACTIVE)
+                status += "".join(f" · {label} {counts[key]}" for key, label in DISPOSITIONS.items()
+                                  if counts[key])
             self.summary.setText(f"任务 #{task['id']}   ·   {status}   ·   "
-                                 f"已完成 {done}/{len(items)} 项   ·   成功 {good} 项")
+                                 f"已完成 {done}/{len(items)} 项   ·   本次成功 {good} 项")
         else:
             self.summary.setText("暂无符合条件的任务")
         self.bar.setValue(round(100 * done / max(1, len(items))))
@@ -282,46 +346,131 @@ class TaskCenter(W.QDialog):
 
         self._issues = []
         self._active_row = None
-        selected = pending = None
+        mode = self.item_filter.currentData()
+        visible = []
         with C.QSignalBlocker(self.table):
-            self.table.clear()
-            for it in items:
-                pid = it.get("paper_id")
-                label = self.titles.get(pid) or (f"文献 #{pid}" if pid else it["item_key"])
-                status = STATUS.get(it["status"], it["status"])
-                if it["status"] == "queued" and it.get("attempts") and task.get("task_type") == "acquire_plan":
-                    status = "待换源"
-                row = W.QTreeWidgetItem([label, status])
-                if it["status"] in ("running", "awaiting_user"):
-                    if self._active_row is None or it["status"] == "awaiting_user":
-                        self._active_row = row
-                    row.setToolTip(1, self.stage(it))
-                if it["status"] in FAILED or it["status"] == "awaiting_user":
-                    self._issues.append(row)
-                    ink = "#ab3939" if it["status"] in FAILED else "#a45a13"
+            if not same_task:
+                self.table.clear()
+                self._rows.clear()
+            ids = {it["id"] for it in items}
+            for key in self._rows.keys() - ids:
+                row = self._rows.pop(key)
+                self.table.takeTopLevelItem(self.table.indexOfTopLevelItem(row))
+            for index, it in enumerate(items):
+                row = self._rows.get(it["id"])
+                if row is None:
+                    row = self._rows[it["id"]] = W.QTreeWidgetItem()
+                    self.table.insertTopLevelItem(index, row)
+                elif self.table.indexOfTopLevelItem(row) != index:
+                    self.table.takeTopLevelItem(self.table.indexOfTopLevelItem(row))
+                    self.table.insertTopLevelItem(index, row)
+                pending = bool(it.get("paper_id") and it["paper_id"] == self.pending.get("paper_id"))
+                manual = pending or it["status"] == "awaiting_user" or bool(it.get("inspection_required"))
+                error = it["status"] in FAILED or (it.get("result") or {}).get("disposition") in {"blocked", "failed"}
+                stalled = self.is_stalled(it)
+                matches = {"all": True, "manual": manual, "error": error, "stalled": stalled}[mode]
+                if not matches and row.isSelected():
+                    row.setSelected(False)
+                hidden = not matches
+                if row.isHidden() != hidden:
+                    row.setHidden(hidden)
+                if matches:
+                    visible.append(row)
+                    if manual or error or stalled:
+                        self._issues.append(row)
+                if pending or (self._active_row is None and it["status"] in {"running", "awaiting_user"}):
+                    self._active_row = row
+                values = self.columns(it, pending, stalled)
+                for i, value in enumerate(values):
+                    if row.text(i) != value:
+                        row.setText(i, value)
+                        row.setToolTip(i, value)
+                ink = ("#ab3939" if error else "#a45a13" if manual or stalled
+                       else "#187364" if it["status"] == "succeeded" else "#153143")
+                if row.foreground(1).color().name() != ink:
                     row.setForeground(1, QtGui.QBrush(QtGui.QColor(ink)))
-                    row.setToolTip(1, it.get("reason") or status)
-                elif it["status"] == "succeeded":
-                    row.setForeground(1, QtGui.QBrush(QtGui.QColor("#187364")))
-                row.setToolTip(0, label)
-                row.setData(0, C.Qt.UserRole, it)
-                self.table.addTopLevelItem(row)
-                if it["id"] == keep:
-                    selected = row
-                if pid and self.pending.get("paper_id") == pid:
-                    pending = row
-            first_issue = self._issues[0] if self._issues else None
-            target = selected or pending or self._active_row or first_issue or self.table.topLevelItem(0)
-            if target:
+                if row.data(0, C.Qt.UserRole) != it:
+                    row.setData(0, C.Qt.UserRole, it)
+            keep = current is not None and current in visible
+            if not keep:
+                target = (self._active_row if self._active_row in visible else
+                          self._issues[0] if self._issues else visible[0] if visible else None)
                 self.table.setCurrentItem(target)
-            if same_task:
-                self.table.doItemsLayout()
+                if target:
+                    self.table.scrollToItem(target)
+            elif self.table.verticalScrollBar().value() != scroll:
                 self.table.verticalScrollBar().setValue(scroll)
-            elif pending:
-                self.table.scrollToItem(pending)
+        self.item_count.setText(f"显示 {len(visible)} / {len(items)} 项")
         self.display_activity()
         self.update_actions()
-        self.show_item(preserve_scroll=same_task and keep is not None and selected is not None)
+        self.show_item(preserve_scroll=keep)
+
+    @staticmethod
+    def is_stalled(it):
+        if it["status"] != "running":
+            return False
+        try:
+            stamp = timestamp(it.get("updated_at") or it.get("started_at"))
+            return (datetime.now(timezone.utc) - stamp).total_seconds() >= STALL_SECONDS
+        except (ValueError, TypeError, OverflowError):
+            return False
+
+    def columns(self, it, pending, stalled):
+        pid = it.get("paper_id")
+        title = self.titles.get(pid) or (f"文献 #{pid}" if pid else it["item_key"])
+        result = it.get("result") or {}
+        history = result.get("history") or []
+        last = history[-1] if history else {}
+        disposition = result.get("disposition")
+        status = STATUS.get(it["status"], it["status"])
+        source = it.get("source") or last.get("source")
+        info = self.stage(it) or self.stage(last)
+        stage = status
+        if pending:
+            source, stage, status = "cdp", "等待人工验证", "等待验证"
+            info = self.pending.get("reason") or "请在出版商浏览器完成验证"
+        elif it["status"] == "queued":
+            if self.task.get("task_type") == "acquire_plan" and (history or it.get("attempts")):
+                stage = status = "待换源"
+                chains = (self.task.get("params") or {}).get("chains") or []
+                if source in chains and chains.index(source) + 1 < len(chains):
+                    info = "下一步 " + self.source_name(chains[chains.index(source) + 1]) + (" · " + info if info else "")
+            else:
+                stage = "尚未开始"
+        elif it["status"] == "running":
+            source = it.get("source") or ("cdp" if self.task["task_type"] == "cdp_batch" else
+                                          (self.task.get("state") or {}).get("source"))
+            info = self.stage(it)
+            stage = "浏览器处理中" if source == "cdp" else "处理中"
+            if (it.get("outcome") or "").startswith("fetching: "):
+                stage = "正在获取"
+            if stalled:
+                info = "疑似停滞 · 2 分钟无更新" + (" · " + info if info else "")
+        elif it["status"] not in ACTIVE:
+            status = DISPOSITIONS.get(disposition, status)
+            if it.get("outcome") == "skipped_by_user":
+                status = "已跳过"
+            stage = status
+            if (self.task.get("task_type") == "acquire_plan" and it.get("attempts") == 0
+                    and disposition not in {"existing", "downloaded"}):
+                stage = "未发起请求"
+            elif disposition == "blocked" and it.get("attempts"):
+                status = stage = "受阻"
+            if (it.get("outcome") or "").startswith("fetching: "):
+                info = "上次进展 · " + info
+            elif disposition == "existing":
+                info = it.get("reason") or "沿用已有附件"
+        via = it.get("via")
+        if via and via != source:
+            info = " · ".join(filter(None, (via, info)))
+        end = it.get("finished_at") or (self.task.get("finished_at") if it["status"] not in ACTIVE else None)
+        elapsed = "—"
+        if it.get("started_at") and (end or it["status"] in ACTIVE):
+            elapsed = self.elapsed(it["started_at"], end)
+        source_label = self.source_name(source) if source else "—"
+        if source == "cdp" and it.get("attempts") == 0 and it["status"] not in {"running", "awaiting_user"} and not pending:
+            source_label = "CDP 未启动"
+        return [title, status, source_label, stage, elapsed, info or "—"]
 
     @staticmethod
     def source_name(name):
@@ -331,8 +480,8 @@ class TaskCenter(W.QDialog):
     @staticmethod
     def elapsed(start, end=None):
         try:
-            until = datetime.fromisoformat(end) if end else datetime.now(timezone.utc)
-            seconds = max(0, int((until - datetime.fromisoformat(start)).total_seconds()))
+            until = timestamp(end) if end else datetime.now(timezone.utc)
+            seconds = max(0, int((until - timestamp(start)).total_seconds()))
         except (ValueError, TypeError, OverflowError):
             return "时间未知"
         minutes, seconds = divmod(seconds, 60)
@@ -341,8 +490,10 @@ class TaskCenter(W.QDialog):
     @staticmethod
     def stage(it):
         value = (it.get("outcome") or "").removeprefix("fetching: ")
-        label = {"verification_required": "镜像要求验证", "site_unreachable": "无法连接",
+        verification = "出版商要求验证" if it.get("source") == "cdp" else "镜像要求验证"
+        label = {"verification_required": verification, "site_unreachable": "无法连接",
                  "downloaded": "PDF 已保存", "rejected": "未发起请求", "fetching": "正在请求",
+                 "available": "全文可用", "skipped_by_user": "已跳过", "no_pdf": "未取得 PDF",
                  "multisource": "正在准备多源下载", "no_oa_version": "未取得全文"}.get(value, value)
         reason = it.get("reason")
         if reason == "no doi":
@@ -362,7 +513,11 @@ class TaskCenter(W.QDialog):
         it = row.data(0, C.Qt.UserRole) if row else {}
         source = self.source_name(it.get("source") or state.get("source") or state.get("chain")
                                   or ("cdp" if task["task_type"] == "cdp_batch" else None))
-        stage = self.stage(it) or ("等待处理验证" if self.pending else "正在准备下一步")
+        stage = self.stage(it) or "正在准备下一步"
+        if self.pending and self.pending.get("paper_id") == it.get("paper_id"):
+            source, stage = self.source_name("cdp"), "等待人工验证"
+        elif source == self.source_name("cdp") and not row:
+            source = "计划来源 CDP"
         if task.get("cancel_requested"):
             stage = "停止中，等待当前请求结束 · " + stage
         title = f"#{it['paper_id']}  " if it.get("paper_id") else ""
@@ -372,12 +527,14 @@ class TaskCenter(W.QDialog):
         if task.get("started_at"):
             info.append("总耗时 " + self.elapsed(task["started_at"]))
         if state.get("next_source"):
-            info.append(f"每组 {state.get('group_size', '?')} 篇，未取得的转交 " +
+            info.append(f"本组 {state.get('group_size', '?')} 篇，未取得的计划转交 " +
                         self.source_name(state["next_source"]))
         self.activity.setText("   ·   ".join(info))
 
     def focus_active(self):
         if self._active_row is not None:
+            if self._active_row.isHidden():
+                self.item_filter.setCurrentIndex(0)
             self.table.setCurrentItem(self._active_row)
             self.table.scrollToItem(self._active_row, W.QAbstractItemView.PositionAtCenter)
 
@@ -400,12 +557,12 @@ class TaskCenter(W.QDialog):
         if pending:
             reason = pending.get("reason") or ""
             lines.append(f"请在出版商浏览器完成验证\n{reason}".rstrip())
-        if it.get("source") and it.get("status") in ("running", "awaiting_user"):
-            lines.append("当前来源  " + self.source_name(it["source"]))
-        if it.get("outcome") or it.get("reason"):
-            lines.append(self.stage(it))
-        if it.get("started_at"):
-            lines.append("本篇耗时  " + self.elapsed(it["started_at"], it.get("finished_at")))
+        if row and row.text(2) != "—":
+            lines.append(f"来源  {row.text(2)}    阶段  {row.text(3)}")
+        if row and row.text(5) != "—" and not pending:
+            lines.append(row.text(5))
+        if row and row.text(4) != "—":
+            lines.append("本篇耗时  " + row.text(4))
         for record in (it.get("result") or {}).get("history", []):
             line = " · ".join(str(record[key]) for key in ("source", "via", "outcome", "reason")
                               if record.get(key))
@@ -415,7 +572,9 @@ class TaskCenter(W.QDialog):
             lines.append(f"任务错误\n{self.task['error_message']}")
         if self.task.get("inspection_required") and not pending:
             lines.append("重试前请检查浏览器和待处理状态。")
-        if not row and self.task.get("result"):
+        if not row and self.task.get("items"):
+            lines.append("没有符合筛选条件的项目。")
+        elif not row and self.task.get("result"):
             lines.append(json.dumps(self.task["result"], ensure_ascii=False, indent=2))
         text = "\n\n".join(lines) or "选择任务和文献，查看处理详情。"
         if text != self.details.toPlainText():
@@ -459,20 +618,27 @@ class TaskCenter(W.QDialog):
         if answer == W.QMessageBox.Yes and self.cancel_button.isEnabled() and self.task["id"] == tid:
             self.send(f"{BASE}/{tid}/cancel", {})
 
-    def retry(self):
-        if not self.retry_button.isEnabled():
+    def retry(self, *, selected=False):
+        button = self.retry_selected if selected else self.retry_button
+        if not button.isEnabled():
             return
         tid = self.task["id"]
         check = bool(self.task.get("inspection_required"))
-        prompt = f"为任务 #{tid} 的可重试项发起新任务？"
+        ids = self.selected_ids() if selected else []
+        scope = f"选中的 {len(ids)} 个可重试项" if selected else "全部可重试项（含筛选隐藏项）"
+        prompt = f"为任务 #{tid} 的{scope}发起新任务？"
         if check:
             prompt += "\n\n请先检查浏览器和待处理状态，确认可以重新运行。"
         answer = W.QMessageBox.question(self, "重试失败项", prompt,
             W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No)
-        still_valid = self.retry_button.isEnabled() and self.task["id"] == tid
+        still_valid = (button.isEnabled() and self.task["id"] == tid
+                       and (not selected or ids == self.selected_ids()))
         if answer == W.QMessageBox.Yes and still_valid and not (
                 self.task.get("inspection_required") and not check):
-            self.send(f"{BASE}/{tid}/retry", {"inspection_acknowledged": check})
+            data = {"inspection_acknowledged": check}
+            if selected:
+                data["item_ids"] = ids
+            self.send(f"{BASE}/{tid}/retry", data)
 
     def export(self):
         if self.export_button.isEnabled():

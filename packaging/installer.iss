@@ -10,13 +10,26 @@
 ; Installation files and user libraries have separate roots.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.0"
+  #error Supply MyAppVersion from packaging/VERSION
+#endif
+#if GetFileVersion(SourcePath + "\..\dist\LiteratureHub\lithub.exe") != MyAppVersion + ".0"
+  #error Console executable version mismatch. Rebuild the bundle first.
+#endif
+#if GetFileVersion(SourcePath + "\..\dist\LiteratureHub\LiteratureHub.exe") != MyAppVersion + ".0"
+  #error Desktop executable version mismatch. Rebuild the bundle first.
 #endif
 #define MyAppName "LiteratureHub"
 #define MyAppExeName "LiteratureHub.exe"
 
 [Setup]
+#ifdef IsolatedTest
+AppId={{A42C4084-8669-4560-9BFF-A39D79A4AE17}
+CreateUninstallRegKey=no
+UsePreviousAppDir=no
+CreateAppDir=yes
+#else
 AppId={{B7E4D1A2-3C5F-4E6B-9A8D-1F0E2C3B4A59}
+#endif
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
@@ -24,7 +37,11 @@ AppPublisher=LiteratureHub contributors
 AppComments=Local literature manager
 LicenseFile=..\LICENSE
 VersionInfoVersion={#MyAppVersion}.0
+#ifdef IsolatedTest
+DefaultDirName={tmp}\LiteratureHub-test
+#else
 DefaultDirName={localappdata}\Programs\{#MyAppName}
+#endif
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
@@ -32,7 +49,11 @@ AllowNoIcons=yes
 ; would land in Program Files, where the app cannot keep its data folder
 PrivilegesRequired=lowest
 OutputDir=..\dist
+#ifdef IsolatedTest
+OutputBaseFilename=LiteratureHub-Isolated-{#MyAppVersion}
+#else
 OutputBaseFilename=LiteratureHub-Setup-{#MyAppVersion}
+#endif
 SetupIconFile=literaturehub.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -62,12 +83,15 @@ Source: "..\dist\LiteratureHub\lithub.exe"; DestDir: "{app}"; Flags: ignoreversi
 Source: "..\dist\LiteratureHub\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
+#ifndef IsolatedTest
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+
+#endif
 
 ; [UninstallDelete] is deliberately absent. User data is kept on uninstall.
 

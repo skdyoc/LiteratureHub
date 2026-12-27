@@ -74,6 +74,7 @@ def _set_context_globals(ctx) -> None:
     else:
         cfg = ctx.cfg
         db = ctx.db
+        db.smart_cfg = cfg
 
 
 def _sync_from_current_context() -> None:
@@ -321,6 +322,41 @@ def paper_markdown(paper_id: int, request: Request) -> dict:
     if request.url.path.startswith("/api/v1/"):
         html = html.replace('src="/api/papers/', 'src="/api/v1/papers/')
     return {"paper_id": paper_id, "html": html}
+
+
+@v1_router.get("/papers/{paper_id}/reading")
+def reading_get(request: Request, paper_id: int) -> dict:
+    from .services.reading import get_reading
+    _require_owner(request)
+    try:
+        return get_reading(db, cfg, paper_id)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@v1_router.get("/papers/{paper_id}/reading/versions/{digest}")
+def reading_version(request: Request, paper_id: int, digest: str) -> Response:
+    from .services.reading_history import version_bytes
+    _require_owner(request)
+    data = version_bytes(db, cfg, paper_id, digest)
+    if data is None:
+        raise HTTPException(404, "原版 PDF 未保留、已变更或暂时无法访问")
+    return Response(content=data, media_type="application/pdf",
+                    headers={"Cache-Control": "no-store", "Content-Disposition": "attachment"})
+
+
+@v1_router.post("/papers/{paper_id}/reading")
+def reading_save(request: Request, paper_id: int, body: dict) -> dict:
+    from .services.reading import save_reading
+    _require_owner(request)
+    try:
+        return save_reading(db, cfg, paper_id, body)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @v1_router.get("/papers/{paper_id}/pdf")
@@ -782,7 +818,8 @@ def download_pdf(paper_id: int) -> dict:
     from . import managed_v2 as mv2
     from .connectors import cdp as cdp_mod
     row = _paper_or_404(paper_id)
-    if row["pdf_status"] == "available":
+    if (blocked := _keep_existing_pdf(row)):
+        _guard_unchecked(blocked)
         return {"status": "already_available",
                 "note": "PDF already indexed; nothing to do"}
     doi = row.get("doi") or ""
@@ -1950,7 +1987,8 @@ def _acquire_batch_run(task_id: int, batch_id: int, paper_ids: list[int],
                 row = db.paper_row(pid)
                 if not row:
                     st = "not_found"
-                elif row["pdf_status"] == "available":
+                elif (blocked := _keep_existing_pdf(row)):
+                    _guard_unchecked(blocked)
                     st = "already_available"
                 elif not row.get("doi"):
                     st = "no_doi"
@@ -2117,7 +2155,8 @@ def acquire_fulltext(paper_id: int,
     doi = row.get("doi")
     if not doi:
         raise HTTPException(400, "paper has no doi")
-    if row["pdf_status"] == "available":
+    if (blocked := _keep_existing_pdf(row)):
+        _guard_unchecked(blocked)
         acquired = {"status": "already_available"}
     else:
         acquired = _try_acquire(paper_id, doi, row)
@@ -2421,8 +2460,9 @@ def _cdp_sync_items(c, task_id: int, st: dict, *, awaiting: bool = False) -> Non
                 (status, outcome, ts, ts, int(row["id"])))
         else:
             c.execute(
-                "UPDATE task_items SET status=?, outcome=?, updated_at=? WHERE id=?",
-                (status, outcome, ts, int(row["id"])))
+                "UPDATE task_items SET status=?, outcome=?, updated_at=?, "
+                "started_at=CASE WHEN ?='queued' THEN started_at ELSE COALESCE(started_at,?) END "
+                "WHERE id=?", (status, outcome, ts, status, ts, int(row["id"])))
 
 
 def _cdp_mutate(task_id: int, mutator, *, event_type: str | None = None,
@@ -2695,6 +2735,17 @@ def _cdp_nothing_to_do(rejected: list[dict]) -> dict:
             "progress": None}
 
 
+def _guard_unchecked(reason):
+    from .services.acquisition import UNCHECKED
+    if reason.startswith(UNCHECKED):
+        raise HTTPException(409, reason)
+
+
+def _keep_existing_pdf(row):
+    from .services.acquisition import existing_pdf
+    return existing_pdf(db, cfg, row)
+
+
 def _cdp_eligible(paper_ids: list[int]) -> tuple[list[int], list[dict]]:
     """(eligible, rejected): which papers a CDP batch may try. Pure lookup - no
     side effects, which is why _start_cdp_batch can call it twice."""
@@ -2713,8 +2764,8 @@ def _cdp_eligible(paper_ids: list[int]) -> tuple[list[int], list[dict]]:
         elif row["kind"] not in _CDP_KINDS:
             rejected.append({"paper_id": pid, "reason":
                              f"kind={row['kind']} not in article|conference|thesis"})
-        elif row["pdf_status"] == "available":
-            rejected.append({"paper_id": pid, "reason": "pdf already available"})
+        elif (existing := _keep_existing_pdf(row)):
+            rejected.append({"paper_id": pid, "reason": existing})
         elif not (row.get("doi") or "").strip():
             rejected.append({"paper_id": pid, "reason": "no doi"})
         elif pid in marked:
@@ -3796,6 +3847,14 @@ def groups_list(kind: str = Query(None, pattern="^(manual|smart|search)$")) -> l
     return library_service.list_groups(db, kind)
 
 
+@v1_router.post("/groups/preview")
+def groups_preview(body: dict) -> dict:
+    try:
+        return {"count": len(db.smart_matches(body, strict=True))}
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+
 @v1_router.post("/groups")
 def groups_create(body: GroupBody) -> dict:
     try:
@@ -3806,7 +3865,10 @@ def groups_create(body: GroupBody) -> dict:
 
 @v1_router.patch("/groups/{group_id}")
 def groups_update(group_id: int, body: dict) -> dict:
-    row = library_service.update_group(db, group_id, body)
+    try:
+        row = library_service.update_group(db, group_id, body)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
     if row is None:
         raise HTTPException(404, "group not found")
     return row
@@ -4975,7 +5037,7 @@ def _require_owner(request: Request) -> None:
     principal = getattr(request.state, "principal", None)
     if not principal or principal.get("credential_type") not in (
             "desktop_owner", "cli_owner"):
-        raise HTTPException(403, "仅 owner 凭据可以管理客户端")
+        raise HTTPException(403, "此操作需要本机所有者凭据")
 
 
 @v1_router.post("/library/backup")
@@ -4988,6 +5050,38 @@ def backup_library(request: Request, body: dict) -> dict:
     with db._lock:
         return create_backup(db.path, root=cfg.root, cfg=cfg, backup_dir=destination,
                              include_assets=True, allow_real_data=True)
+
+
+@v1_router.post("/library/quality")
+def library_quality(request: Request, body: dict) -> dict:
+    from .services.quality import inspect_library
+    _require_owner(request)
+    return inspect_library(db, cfg, deep=body.get("deep") is not False)
+
+
+@v1_router.post("/library/portable")
+def library_portable(request: Request, body: dict) -> dict:
+    from .services.portable import export_portable
+    _require_owner(request)
+    target = body.get("target")
+    if not isinstance(target, str) or not Path(target).is_absolute():
+        raise HTTPException(400, "请选择新副本的绝对路径")
+    dry = body.get("dry_run") is not False
+    plan = body.get("plan_id") or ""
+    if not dry and (not isinstance(plan, str) or not plan):
+        raise HTTPException(409, "请先预检并确认换机清单")
+    return export_portable(db, target, cfg=cfg, root=cfg.root, dry_run=dry, plan_id=plan)
+
+
+@v1_router.post("/acquire/preflight/check")
+def acquire_preflight(request: Request, body: dict) -> dict:
+    from .services.acquisition import preflight
+    _require_owner(request)
+    ids = body.get("paper_ids")
+    if not isinstance(ids, list) or len(ids) > 500 or any(
+            type(n) is not int or n <= 0 for n in ids):
+        raise HTTPException(422, "请选择至多 500 篇文献")
+    return preflight(db, cfg, ids)
 
 
 @v1_router.get("/library/external")

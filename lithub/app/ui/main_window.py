@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -273,9 +274,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_shutdown.hide()
         for caption, slot in (
             ("清空搜索", self.clear_search),
+            ("保存当前筛选为智能分组", lambda: self._smart_dialog(current=True)),
             ("审核队列", self.open_review),
             ("重复处理", self.open_dups),
+            ("文献库体检", self.open_quality),
             ("库管理", self.open_library_actions),
+            ("版本与更新", self.open_updates),
             ("键盘快捷键", self.show_shortcuts),
         ):
             more.addAction(caption, slot)
@@ -598,6 +602,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stat_chip.setText(f"{s.get('papers', 0)} 篇 / {s.get('with_pdf', 0)} PDF / "
                                f"{s.get('with_md', 0)} MD / {s.get('files', 0)} 文件")
         self.stat_chip.setToolTip(self.stat_chip.text())
+        self._smart_options = {
+            "year": [str(y["year"]) for y in s.get("years") or []],
+            "tag": [t["name"] for t in s.get("tags") or []],
+        }
         self.sidebar.set_stats(s)
         self.sidebar.mark_active(self.filter)
 
@@ -666,6 +674,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 by_id = {row["id"]: row for row in rows}
                 rows = [by_id[pid] for pid in self._recent_papers() if pid in by_id]
             self._show_rows(rows)
+            if any(g.get("inspection") and g["id"] == self.filter.group_id for g in self._groups):
+                self.refresh_groups()
             self.first_import.setVisible(not rows and not self.query and self.filter.group == "all")
 
         def failed(error: Exception) -> None:
@@ -699,9 +709,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_bulkbar()
         self.empty.setVisible(not rows)
         self.list_count.setText(f"{len(rows)} 篇")
-        pdf = sum(row.get("pdf_status") == "available" for row in rows)
-        indexed = sum(PaperTableModel.is_searchable(row) for row in rows)
-        self.list_footer.setText(f"{len(rows)} 篇文献   ·   {pdf} 篇有 PDF   ·   {indexed} 篇全文可检索")
+        def linked(row, kind):
+            return row.get(kind + "_linked", row.get(kind + "_status") == "available")
+
+        pdf = sum(linked(row, "pdf") for row in rows)
+        empty = sum(not linked(row, "pdf") and not linked(row, "md") for row in rows)
+        indexed = sum(row.get("body_status") in ("indexed", "partial")
+                      and (row.get("body_chars", 1) or 0) > 0 for row in rows)
+        self.list_footer.setText(
+            f"共 {len(rows)} 篇   ·   已关联 PDF {pdf}   ·   正文索引 {indexed}   ·   无附件 {empty}")
+        self.list_footer.setToolTip(
+            "统计当前列表。正文索引包括部分索引，无附件表示未关联 PDF 或 Markdown。"
+            "检查可读性请打开「更多 → 文献库体检」。")
 
     def select_paper(self, pid: int | None) -> None:
         self._detail_request += 1
@@ -863,34 +882,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run("新建分组", job, done=done)
 
     def new_smart_group(self) -> None:
-        by = prompt(self, "智能分组规则类型:\nyear(按年份) / journal(按期刊名) / tag(按标签) / "
-                          "has_pdf(true|false) / has_md(true|false)", "year")
-        if not by:
-            return
-        if by in ("year", "journal", "tag"):
-            value = prompt(self, f"规则值({'如 2023' if by == 'year' else '如 open access' if by == 'tag' else '期刊全名'}):")
-            if not value:
-                return
-            if by == "year":
-                try:
-                    value = int(value)
-                except ValueError:
-                    pass
-        else:
-            value = prompt(self, "值(true/false):", "true") != "false"
-        name = prompt(self, "智能分组名称:", f"{by}={value}")
-        if not name:
-            return
+        self._smart_dialog()
 
-        def job() -> dict:
-            return self.api.post(paths.GROUPS, {"name": name, "kind": "smart", "criteria": {"by": by, "value": value}})
+    def _smart_dialog(self, group=None, *, current=False) -> None:
+        from .smart_groups import SmartGroupDialog
+        dialog = SmartGroupDialog(self, group, current)
+        accepted = dialog.exec()
+        dialog.deleteLater()
+        if not accepted:
+            return
+        body = dialog.body
 
-        def done(_r: dict) -> None:
-            self.toast(f"智能分组已创建:{name}")
+        def job():
+            if group:
+                return self.api.patch(paths.GROUP.format(group["id"]), body)
+            return self.api.post(paths.GROUPS, body)
+
+        def done(_r):
+            self.toast(f"已保存智能分组 {body['name']}")
             self.refresh_groups()
-        self.run("新建智能分组", job, done=done)
+            if group and self.filter.group_id == group["id"]:
+                self._navigated(filters.for_group(group["id"], body["name"]))
+        self.run("保存智能分组", job, done=done)
 
     def rename_group(self, g: dict) -> None:
+        if g.get("kind") == "smart":
+            self._smart_dialog(g)
+            return
         name = prompt(self, "分组重命名:", g["name"])
         if not name or name == g["name"]:
             return
@@ -1016,6 +1034,21 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             self.toast(f"任务中心打开失败: {e}", True)
 
+    def open_updates(self) -> None:
+        from .updates import UpdateDialog
+        UpdateDialog(self).exec()
+
+    def open_quality(self) -> None:
+        from .quality import QualityDialog
+        dialog = QualityDialog(self.api, self)
+
+        def locate(pid):
+            self.detail_button.setChecked(True)
+            self.select_paper(pid)
+        dialog.locate.connect(locate)
+        dialog.exec()
+        self.refresh_groups()
+
     def open_library_actions(self) -> None:
         try:
             from .library_actions import LibraryActions
@@ -1091,22 +1124,27 @@ class MainWindow(QtWidgets.QMainWindow):
         def job():
             how = self.api.setting("app.pdf_reader") or "builtin"
             if how != "builtin":
-                return how, None, ""
+                return how, None, "", None
             try:
                 import pymupdf
                 data = self.api.get_bytes(paths.PAPER_PDF.format(pid))
                 with pymupdf.open(stream=data, filetype="pdf") as check:   # is it a readable PDF at all?
                     check.page_count
-                return how, data, ""
+                try:
+                    state = self.api.get(paths.PAPER_READING.format(pid), timeout=8)
+                except Exception as exc:
+                    # A slow or older server must not prevent opening the PDF.
+                    state = exc
+                return how, data, "", state
             except ApiError:
                 raise
             except Exception as e:                    # pymupdf missing, or not a readable PDF
-                return how, None, f"{type(e).__name__}: {e}"
+                return how, None, f"{type(e).__name__}: {e}", None
 
         def done(out) -> None:
-            how, data, why = out
+            how, data, why, state = out
             if data is not None:
-                self.show_pdf_reader(pid, data)
+                self.show_pdf_reader(pid, data, state)
                 self.note_read(pid)
                 return
             if how == "builtin":
@@ -1114,16 +1152,20 @@ class MainWindow(QtWidgets.QMainWindow):
             self.open_external(paths.PAPER_PDF.format(pid))
         self.run("打开PDF", job, done=done)
 
-    def show_pdf_reader(self, pid: int, data: bytes) -> None:
+    def show_pdf_reader(self, pid: int, data: bytes, state=None) -> None:
         old = self._pdf_readers.get(pid)
         if old is not None and old.isVisible():
-            old.raise_()                   # already open: bring it forward
-            old.activateWindow()
-            return
+            if old.pdf_sha256 == hashlib.sha256(data).hexdigest():
+                old.raise_()
+                old.activateWindow()
+                return
+            if not old.close():
+                return
         row = next((r for r in self._rows if r["id"] == pid), None)
         title = (row or {}).get("title") or texts.basename((row or {}).get("folder")) or f"文献 #{pid}"
         url = paths.PAPER_PDF.format(pid)
-        reader = PdfReader(data, title, open_external=lambda: self.open_external(url), parent=self)
+        reader = PdfReader(data, title, api=self.api, paper_id=pid, reading_state=state,
+                           open_external=lambda: self.open_external(url), parent=self)
         self._pdf_readers[pid] = reader
         reader.show()
 
@@ -1304,6 +1346,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.detail.has_drafts() and not self._confirm("有文献草稿尚未保存。放弃草稿并退出？"):
             event.ignore()
             return
+        for reader in list(self._pdf_readers.values()):
+            if reader.isVisible() and not reader.close():
+                event.ignore()
+                return
         self._job_timer.stop()
         if self._tray is not None:
             self._tray.hide()

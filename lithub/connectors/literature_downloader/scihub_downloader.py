@@ -633,13 +633,21 @@ class SciHubDownloader:
             stream=True
         )
 
-        if pdf_response.status_code != 200:
-            raise Exception(f"PDF 下载失败: HTTP {pdf_response.status_code}")
+        try:
+            if pdf_response.status_code != 200:
+                raise Exception(f"PDF 下载失败: HTTP {pdf_response.status_code}")
 
-        with open(output_path, 'wb') as f:
-            for chunk in pdf_response.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
+            stream = getattr(type(self.session), "pdf_chunks", None)
+            chunks = (stream(self.session, pdf_response) if stream else
+                      pdf_response.iter_content(chunk_size=65536))
+            with open(output_path, 'wb') as f:
+                for chunk in chunks:
+                    if chunk:
+                        f.write(chunk)
+        finally:
+            close = getattr(pdf_response, "close", None)
+            if close:
+                close()
 
         # 写入后校验 %PDF 魔数，失败则删除残留并抛错
         with open(output_path, 'rb') as f:

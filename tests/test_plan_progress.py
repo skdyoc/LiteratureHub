@@ -48,9 +48,9 @@ def test_parent_livesync_one_running_one_rejected_and_one_queued(db, monkeypatch
     launch = lambda *_: {"task_id": child, "rejected": [{"paper_id": ids[2], "reason": "no doi"}]}
     acquisition._run(db, manager, parent, ["multisource"], ids, launch)
     assert observed == [["running", "queued", "failed"], ["failed", "running", "failed"]]
-    assert [i["attempts"] for i in tasks.list_items(db, parent)] == [1, 1, 1]
+    assert [i["attempts"] for i in tasks.list_items(db, parent)] == [1, 1, 0]
     assert all(i["finished_at"] for i in tasks.list_items(db, parent))
-    assert len([e for e in tasks.list_events(db, parent) if e["event_type"] == "source_attempt"]) == 3
+    assert len([e for e in tasks.list_events(db, parent) if e["event_type"] == "source_attempt"]) == 2
 
 def test_small_windows_reach_browser_before_the_next_group(db):
     ids = [db.upsert_paper(f"fallback/{i}", import_root="test")[0] for i in range(5)]
@@ -65,7 +65,7 @@ def test_small_windows_reach_browser_before_the_next_group(db):
             return {"rejected": [{"paper_id": pid, "reason": "no doi"} for pid in group]}
         acquisition._run(db, manager, parent, ["multisource", "cdp"], ids, launch, size)
         assert len(set(c[2] for c in calls)) == len(calls)
-        assert all(i["attempts"] == 2 and i["status"] == "failed"
+        assert all(i["attempts"] == 0 and len(i["result"]["history"]) == 2 and i["status"] == "failed"
                    for i in tasks.list_items(db, parent))
         return [(name, group) for name, group, key in calls]
     assert run(0) == [("multisource", ids), ("cdp", ids)]
@@ -73,15 +73,19 @@ def test_small_windows_reach_browser_before_the_next_group(db):
                       for name in ("multisource", "cdp")]
 
 
-def test_plan_window_skips_successful_papers_and_preserves_limit():
-    ids = list(range(118))
-    pending = list(ids)
-    chunks = acquisition._groups(["multisource", "cdp"], ids, pending, 3)
-    assert next(chunks) == (0, 0, [0, 1, 2])
-    pending.remove(1)
-    assert next(chunks) == (1, 0, [0, 2])
-    assert next(chunks) == (0, 3, [3, 4, 5])
-    assert [len(c[2]) for c in acquisition._groups(["multisource"], ids, ids, 3)] == [50, 50, 18]
+def test_plan_preserves_50_paper_limit_and_118_outcomes(db):
+    ids = [db.upsert_paper(f"split/{n}")[0] for n in range(118)]
+    parent = tasks.create_task(db, task_type="acquire_plan", params={"paper_ids": ids},
+        items=[dict(item_key=str(pid), item_type="paper", paper_id=pid) for pid in ids],
+        created_by="unit")[0]["id"]
+    manager = SimpleNamespace(boot_id="test", should_stop=lambda _: False)
+    batches = []
+    def launch(name, group, key):
+        batches.append(group)
+        return {"rejected": [{"paper_id": pid, "reason": "no doi"} for pid in group]}
+    acquisition._run(db, manager, parent, ["multisource"], ids, launch, 3)
+    assert [len(batch) for batch in batches] == [50, 50, 18]
+    assert tasks.get_task(db, parent)["result"]["counts"] == {"blocked": 118}
 
 
 def test_acquire_batch_routes_118_to_plan(client, monkeypatch):

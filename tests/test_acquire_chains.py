@@ -1667,7 +1667,8 @@ def test_cdp_batch_with_nothing_eligible_starts_nothing(client, monkeypatch):
 
     monkeypatch.setattr(CdpDownloader, "start", boom)
     has_pdf = _paper(m, "10.9999/has-pdf", name="chain/has-pdf")
-    m.db.set_status(has_pdf, pdf_status="available")
+    from conftest import attach_readable_pdf
+    attach_readable_pdf(m, has_pdf)
     from lithub.services import tasks as ts
     running, _ = ts.create_task(
         m.db, task_type="cdp_batch", params={"paper_ids": [987654]},
@@ -1694,7 +1695,8 @@ def test_cdp_batch_with_nothing_eligible_starts_nothing(client, monkeypatch):
 def test_runner_with_nothing_eligible_records_nothing(client):
     import lithub.main as m
     pid = _paper(m)
-    m.db.set_status(pid, pdf_status="available")
+    from conftest import attach_readable_pdf
+    attach_readable_pdf(m, pid)
     before = m.db._conn.execute(
         "SELECT COUNT(*) FROM tasks WHERE task_type='acquire'").fetchone()[0]
     r = runner.start(_Static(lambda *a: {}), [pid], cfg=m.cfg, db=m.db,

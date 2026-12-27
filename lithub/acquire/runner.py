@@ -181,8 +181,9 @@ def wait_all(timeout: float = 30.0) -> None:
             pass
 
 
-def _eligibility(db, paper_ids: list[int], skip_group: str
+def _eligibility(db, paper_ids: list[int], skip_group: str, cfg=None
                  ) -> tuple[list[int], list[dict]]:
+    from ..services.acquisition import existing_pdf
     # CDP 的跳过记录和无权限分组只约束出版商浏览器。保留旧调用签名。
     eligible: list[int] = []
     rejected: list[dict] = []
@@ -190,8 +191,8 @@ def _eligibility(db, paper_ids: list[int], skip_group: str
         row = db.paper_row(pid)
         if not row:
             rejected.append({"paper_id": pid, "reason": "not_found"})
-        elif row["pdf_status"] == "available":
-            rejected.append({"paper_id": pid, "reason": "pdf already available"})
+        elif (reason := existing_pdf(db, cfg, row)):
+            rejected.append({"paper_id": pid, "reason": reason})
         elif not (row.get("doi") or "").strip():
             rejected.append({"paper_id": pid, "reason": "no doi"})
         else:
@@ -231,7 +232,7 @@ def start(chain, paper_ids, *, cfg, db, skip_group: str,
                     "progress": f"/api/batch-progress/{batch_id}",
                     "task_id": int(existing["id"]), "reused": True,
                     "state": existing["status"]}
-    eligible, rejected = _eligibility(db, paper_ids, skip_group)
+    eligible, rejected = _eligibility(db, paper_ids, skip_group, cfg)
     if not eligible:
         # 没有一篇够格:什么都没发生,不留任务记录、不占批次号
         return {"batch_id": None, "total": 0, "eligible": [], "rejected": rejected,
@@ -434,6 +435,9 @@ def _run(chain, task_id: int, batch_id: int, pids: list[int], cfg, db,
             "outcome": outcome if outcome is not None else display,
             "finished": item_status not in task_service.ITEM_ACTIVE_STATUSES,
         }
+        if event_type == "item_started":
+            upd["started"] = True
+            upd["increment_attempts"] = True
         if reason:
             upd["reason"] = reason
         if via:
@@ -504,19 +508,24 @@ def _run(chain, task_id: int, batch_id: int, pids: list[int], cfg, db,
                                   outcome=CANCELLED,
                                   reason="cancelled before start", current=None)
                     break
-                _set_item(pid, f"fetching: {chain.NAME}", "running",
-                          outcome=f"fetching: {chain.NAME}", current=pid,
-                          increment=False, event_type="item_started",
-                          event_message=f"fetching paper {pid}")
                 row = db.paper_row(pid)
                 if not row:
                     _set_item(pid, "not_found", "failed", outcome="not_found",
                               reason="paper not found", current=None)
                     continue
-                if row["pdf_status"] == "available":
-                    _set_item(pid, "already_available", "succeeded",
-                              outcome="already_available", current=None)
+                from ..services.acquisition import existing_pdf, EXISTING
+                blocked = existing_pdf(db, cfg, row)
+                if blocked:
+                    found = blocked == EXISTING
+                    outcome = "already_available" if found else "unverified"
+                    _set_item(pid, outcome, "succeeded" if found else "failed",
+                              outcome=outcome, reason=blocked, current=None,
+                              result={"disposition": "existing" if found else "blocked"})
                     continue
+                _set_item(pid, f"fetching: {chain.NAME}", "running",
+                          outcome=f"fetching: {chain.NAME}", current=pid,
+                          increment=False, event_type="item_started",
+                          event_message=f"fetching paper {pid}")
                 workdir = temp_root / f"p{pid}"
                 before = _snapshot(workdir)
                 try:

@@ -14,6 +14,11 @@ PAPER = "/api/v1/papers/{}"                     # GET 详情 / PATCH 保存 / DE
 PAPER_TAGS = "/api/v1/papers/{}/tags"           # POST 加标签 / DELETE ?name= 去掉
 PAPERS_DELETE_BATCH = "/api/v1/papers/delete-batch"
 PAPER_MARKDOWN = "/api/v1/papers/{}/markdown"   # 服务端渲染好的安全 HTML
+PAPER_READING = "/api/v1/papers/{}/reading"
+READING_VERSION = PAPER_READING + "/versions/{}"
+GROUP_PREVIEW = "/api/v1/groups/preview"
+LIBRARY_QUALITY = "/api/v1/library/quality"
+LIBRARY_PORTABLE = "/api/v1/library/portable"
 PAPER_PDF = "/api/v1/papers/{}/pdf"
 PAPER_IMAGE = "/api/v1/papers/{}/images/{}"       # Markdown 预览里的图片,见下面的 EXTRA
 PAPER_CITE = "/api/v1/papers/{}/cite"           # ?format=bibtex|gbt7714
@@ -79,6 +84,7 @@ EXTRA = {
 
 #: app 用到的全部业务接口(每个都必须对应后端真实路由)
 ENDPOINTS = frozenset(filter(None, (
+    PAPER_READING, READING_VERSION, GROUP_PREVIEW, LIBRARY_QUALITY, LIBRARY_PORTABLE,
     STATS, PAPERS, PAPER, PAPER_TAGS, PAPERS_DELETE_BATCH, PAPER_MARKDOWN, PAPER_PDF,
     PAPER_CITE, PAPER_SIMILAR,
     IMPORT, IMPORT_PDF, IMPORT_ELSEVIER, SEARCH_EXTERNAL, SEARCH_GROUP_MOVE,

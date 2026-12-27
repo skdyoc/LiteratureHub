@@ -70,12 +70,29 @@ Intro text.
 """
 
 
+def readable_pdf(path):
+    """A tiny, structurally valid PDF for eligibility/availability fixtures."""
+    import pymupdf
+    with pymupdf.open() as doc:
+        doc.new_page()
+        doc.new_page()
+        path.write_bytes(doc.tobytes())
+    return path
+
+
+def attach_readable_pdf(m, pid):
+    from lithub.asset_store import AssetStore
+    path = readable_pdf(m.cfg.root / f"valid-{pid}.pdf")
+    AssetStore(m.cfg, m.db).observe_file(paper_id=pid, kind="pdf", path=path,
+                                         rel_path=path.name, idempotency_key=path.name)
+
+
 def make_paper(root: Path, name: str, md_text: str, source_name: str | None = None,
                with_pdf: bool = True, with_md: bool = True) -> Path:
     d = root / name
     (d / "images").mkdir(parents=True)
     if with_pdf:
-        (d / "paper.pdf").write_bytes(b"%PDF-1.4 fake-bytes-" + b"x" * 128)
+        readable_pdf(d / "paper.pdf")
     if with_md:
         (d / "full.md").write_text(md_text, encoding="utf-8")
     (d / "layout.json").write_text('{"pages": []}', encoding="utf-8")

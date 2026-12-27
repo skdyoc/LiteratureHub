@@ -262,8 +262,8 @@ def test_cdp_batch_gates_and_downloads(client, monkeypatch):
     p_has, _ = m.db.upsert_paper("cdp/has", import_root="test")
     m.db.set_field(p_has, "kind", "article", "manual", 1.0)
     m.db.set_field(p_has, "doi", "10.1000/cdp-has", "manual", 1.0)
-    m.db.upsert_file(p_has, "pdf", Path("x.pdf"), "paper.pdf", "sha-x", 10, "")
-    m.db.set_status(p_has, pdf_status="available")
+    from conftest import attach_readable_pdf
+    attach_readable_pdf(m, p_has)
 
     r = client.post("/api/cdp/batch",
                     json={"paper_ids": [p_ok, p_ppt, p_has, 9999]})

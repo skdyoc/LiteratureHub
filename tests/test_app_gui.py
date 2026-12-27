@@ -490,14 +490,22 @@ def test_bulk_remove_cancel_is_distinct_from_keeping_managed_files(gui, client, 
 
 # ================================================================ groups
 
-def test_groups_new_rename_delete_and_filter(gui, client, answers):
+def test_groups_new_rename_delete_and_filter(gui, client, answers, monkeypatch):
     win = gui
     answers.prompt += ["风能"]                           # 新建手动分组名称
     win.new_group()
     settle(win)
     g = next(x for x in client.get("/api/v1/groups").json() if x["name"] == "风能")
     assert g["kind"] == "manual"
-    answers.prompt += ["year", "2025", "year=2025"]      # rule type, rule value, name (as proposed)
+    from lithub.app.ui.smart_groups import SmartGroupDialog
+
+    def fill(dialog):
+        dialog.rows[0].value.setEditText("2025")
+        dialog.name.setText("year=2025")
+        dialog.save()
+        return dialog.result()
+
+    monkeypatch.setattr(SmartGroupDialog, "exec", fill)
     win.new_smart_group()
     settle(win)
     groups = client.get("/api/v1/groups").json()
@@ -539,7 +547,39 @@ def test_groups_new_rename_delete_and_filter(gui, client, answers):
     assert g["id"] not in win.sidebar._group_buttons
 
 
-def test_an_empty_or_cancelled_group_name_creates_nothing(gui, client, answers):
+def test_smart_editor_current_preview_and_presets(gui):
+    from lithub.app.ui.smart_groups import SmartGroupDialog
+    from lithub.app.logic.filters import Filter
+    gui.filter = Filter(group="nopdf", nopdf=True)
+    gui.query = "heat"
+    dialog = SmartGroupDialog(gui, current=True)
+    dialog.show()
+    try:
+        assert dialog.criteria() == {"match": "all", "rules": [
+            {"by": "query", "value": "heat"}, {"by": "has_pdf", "value": False}]}
+        dialog.mode.setCurrentIndex(1)
+        assert dialog.criteria()["match"] == "any"
+        dialog.preview()
+        dialog.rows[0].value.setText("changed")
+        settle(gui)
+        assert not dialog.feedback.text()
+        dialog.preset("待补 DOI")
+        dialog.preview()
+        settle(gui)
+        assert "匹配" in dialog.feedback.text()
+        for label, key in [("可转 Markdown", "convertible"), ("需复核", "review")]:
+            dialog.preset(label)
+            assert dialog.criteria() == {"by": key, "value": True}
+        dialog.add()
+        dialog.save()
+        assert "年份" in dialog.feedback.text()
+    finally:
+        dialog.reject()
+
+
+def test_an_empty_or_cancelled_group_name_creates_nothing(gui, client, answers, monkeypatch):
+    from lithub.app.ui.smart_groups import SmartGroupDialog
+    monkeypatch.setattr(SmartGroupDialog, "exec", lambda self: 0)
     win = gui
     win.new_group()
     settle(win)
@@ -876,7 +916,10 @@ def test_what_the_service_cannot_do_is_said_as_it_is(gui, toasts):
     """No key / token configured in the temporary data root: the service answers 501 and the
     pane shows exactly that - nothing is invented, nothing silently skipped."""
     win = gui
-    pid = _ids(win)[0]
+    # When import timestamps differ the first row can already have Markdown.
+    # Exercise the actual unconfigured conversion path regardless of sort order.
+    pid = next(r["id"] for r in win._rows
+               if r["pdf_status"] == "available" and r["md_status"] != "available")
     win.select_paper(pid)
     settle(win)
     d = win.detail

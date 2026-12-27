@@ -40,7 +40,7 @@ EXIT_NOT_IMPLEMENTED = 7
 
 COMMANDS = ("serve", "desktop", "selftest", "version", "libraries", "doctor", "search",
             "paper", "import", "backup", "restore", "verify", "repair",
-            "migrate", "recover-copy", "links", "unlock", "client", "acquire", "task", "tool")
+            "migrate", "recover-copy", "quality", "portable", "links", "unlock", "client", "acquire", "task", "tool", "mcp")
 
 EXIT_CODES_HELP = (
     "exit codes: 0 ok | 1 failed | 2 usage | 3 lock/service conflict | "
@@ -450,8 +450,8 @@ def build_parser() -> _Parser:
     sub = ap.add_subparsers(dest="command", metavar="{serve,desktop,selftest,"
                                                    "version,libraries,doctor,search,paper,"
                                                    "import,backup,restore,verify,"
-                                                   "repair,migrate,recover-copy,links,unlock,client,"
-                                                   "acquire,task,tool}")
+                                                   "repair,migrate,recover-copy,quality,portable,links,unlock,client,"
+                                                   "acquire,task,tool,mcp}")
 
     def add(name: str, **kw):
         p = sub.add_parser(name, parents=[common], allow_abbrev=False, **kw)
@@ -525,6 +525,13 @@ def build_parser() -> _Parser:
     p = add("repair", help="修复派生索引状态(默认预览；--apply 先备份再修)")
     p.add_argument("--apply", action="store_true")
     p.add_argument("--backup-dir", default=None)
+
+    p = add("quality", help="只读检查 PDF 可读性、附件和正文覆盖")
+    p.add_argument("--quick", action="store_true", help="跳过附件哈希复核")
+    p = add("portable", help="创建可独立使用的换机副本，默认只预检")
+    p.add_argument("--target", required=True)
+    p.add_argument("--plan-id", default="")
+    p.add_argument("--apply", action="store_true")
 
     p = add("links", help="离线列出、核验、重新定位外部文件")
     p.add_argument("action", choices=("list", "check", "relocate"))
@@ -618,6 +625,7 @@ def build_parser() -> _Parser:
     tp.add_argument("--force", action="store_true",
                     help="即使任务需要人工检查也清理临时文件")
 
+    add("mcp", help="通过标准输入输出启动本地只读 MCP 服务")
     p = add("tool", help="AI 工具注册表、调用与人工确认")
     lsub = p.add_subparsers(dest="tool_cmd",
                             metavar="{list,schema,call,confirm}")
@@ -1180,6 +1188,29 @@ def _cmd_repair(ns) -> int:
         print(f"repair {res.get('status')}: {res.get('fixed')}")
         return EXIT_OK
     return _emit_result(ns, res, "repair")
+
+
+def _cmd_library_check(ns) -> int:
+    from .services.quality import inspect_library
+    from .services.portable import export_portable
+    command = "portable" if hasattr(ns, "target") else "quality"
+    ctx = _read_only_ctx(ns, command)
+    try:
+        if ctx.db is None or not ctx.db.is_v2:
+            return _err(ns, "NOT_V2", "请指定已存在的 v2 库", EXIT_REFUSED)
+        if command == "quality":
+            result = inspect_library(ctx.db, ctx.cfg, deep=not ns.quick)
+        else:
+            apply = ns.apply and not _dry(ns)
+            if not Path(ns.target).is_absolute() or (apply and not ns.plan_id):
+                return _err(ns, "USAGE", "需提供绝对目标路径，提交时需要 --plan-id", EXIT_USAGE)
+            result = export_portable(ctx.db, ns.target, cfg=ctx.cfg, root=_root(ns),
+                                     dry_run=not apply, plan_id=ns.plan_id)
+    finally:
+        ctx.close()
+    if not _json(ns):
+        print(json.dumps(result.get("counts", result), ensure_ascii=False, indent=2))
+    return _emit_result(ns, result, command)
 
 
 def _cmd_links(ns) -> int:
@@ -2100,6 +2131,19 @@ def _parse_tool_arguments(ns):
         raise CliError("USAGE", f"--arguments 不是合法 JSON: {e}", EXIT_USAGE)
 
 
+def _cmd_mcp(ns) -> int:
+    from .mcp_server import serve
+    output = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):
+        ctx = _read_only_ctx(ns, "mcp")
+        try:
+            ctx.require_db()
+            serve(ctx, getattr(sys.stdin, "buffer", sys.stdin), output)
+        finally:
+            ctx.close()
+    return EXIT_OK
+
+
 def _cmd_tool(ns) -> int:
     sub = getattr(ns, "tool_cmd", None)
     if not sub:
@@ -2564,10 +2608,10 @@ def main(argv: list[str] | None = None) -> int:
         "serve": _cmd_serve, "search": _cmd_search, "paper": _cmd_paper,
         "import": _cmd_import, "backup": _cmd_backup, "verify": _cmd_verify,
         "restore": _cmd_restore, "repair": _cmd_repair,
-        "migrate": _cmd_migrate, "recover-copy": _cmd_recover_copy, "links": _cmd_links,
+        "migrate": _cmd_migrate, "recover-copy": _cmd_recover_copy, "links": _cmd_links, "quality": _cmd_library_check, "portable": _cmd_library_check,
         "unlock": _cmd_unlock,
         "client": _cmd_client, "acquire": _cmd_acquire,
-        "task": _cmd_task, "tool": _cmd_tool,
+        "task": _cmd_task, "tool": _cmd_tool, "mcp": _cmd_mcp,
     }.get(cmd or "desktop")
     api_url = str(getattr(ns, "api_url", os.environ.get("LITHUB_API_URL", ""))).strip()
     api_token = str(getattr(ns, "api_token", os.environ.get("LITHUB_API_TOKEN", ""))).strip()

@@ -540,6 +540,10 @@ class Database:
         self._root = Path(root) if root is not None else None
         self._read_tmpdir: Path | None = None
         self._lock = threading.RLock()
+        self.smart_cfg = None
+        self.smart_lock = threading.Lock()
+        self.smart_quality = None
+        self.smart_probes = {}
         self._tx_depth = 0
         self._conn_obj: sqlite3.Connection | None = None
         self._is_v2_flag: bool | None = None
@@ -1415,11 +1419,17 @@ class Database:
                     by_id[pid][field].append(name)
             if self.is_v2:
                 for pid in batch:
-                    by_id[pid]["body_status"] = "missing"
-                for pid, status in self._conn.execute(
-                        f"SELECT paper_id,body_status FROM paper_index_status "
+                    by_id[pid].update(body_status="missing", body_chars=0,
+                                      pdf_linked=False, md_linked=False)
+                for pid, status, chars in self._conn.execute(
+                        f"SELECT paper_id,body_status,body_chars FROM paper_index_status "
                         f"WHERE paper_id IN ({marks})", batch):
-                    by_id[pid]["body_status"] = status
+                    by_id[pid].update(body_status=status, body_chars=chars or 0)
+                for pid, kind in self._conn.execute(
+                        "SELECT p.paper_id,a.kind FROM paper_assets p JOIN assets a USING(asset_id) "
+                        "WHERE p.status<>'superseded' AND a.kind IN ('pdf','md') "
+                        f"AND p.paper_id IN ({marks})", batch):
+                    by_id[pid][kind + "_linked"] = True
         for pid, fragment in fragments.items():
             if pid in by_id:
                 by_id[pid]["snippet"] = fragment
@@ -1533,11 +1543,9 @@ class Database:
                      criteria: dict | None = None) -> int:
         if kind not in ("manual", "smart", "search"):
             raise ValueError("kind must be manual|smart|search")
-        if kind == "smart" and not isinstance(criteria, dict) or \
-                (kind == "smart" and criteria.get("by") not in
-                 ("year", "journal", "tag", "has_pdf", "has_md", "kind")):
-            raise ValueError("smart group needs criteria.by in "
-                             "year|journal|tag|has_pdf|has_md|kind")
+        if kind == "smart":
+            from .services.smart_groups import validate
+            validate(self, criteria)
         with self.tx() as c:
             cur = c.execute(
                 "INSERT INTO groups(name, kind, criteria, created_at) "
@@ -1564,41 +1572,34 @@ class Database:
                                (group_id,)).fetchone()
         return dict(r) if r else None
 
-    def smart_matches(self, criteria: dict) -> list[int]:
-        by, val = criteria.get("by"), criteria.get("value")
-        rows = self.list_papers(sort="title_asc")
-        if by == "year":
-            return [r["id"] for r in rows if r.get("year") == val]
-        if by == "journal":
-            v = str(val or "").strip().lower()
-            return [r["id"] for r in rows
-                    if v and (r.get("journal") or "").lower() == v]
-        if by == "tag":
-            return [r["id"] for r in rows if val in (r.get("tags") or [])]
-        if by == "has_pdf":
-            want = bool(val)
-            return [r["id"] for r in rows
-                    if (r["pdf_status"] == "available") == want]
-        if by == "has_md":
-            want = bool(val)
-            return [r["id"] for r in rows
-                    if (r["md_status"] == "available") == want]
-        if by == "kind":
-            return [r["id"] for r in rows if r.get("kind") == val]
-        return []
+    def smart_matches(self, criteria: dict, *, strict=False) -> list[int]:
+        from .services.smart_groups import Evaluation, validate
+        try:
+            if strict:
+                validate(self, criteria)
+            return Evaluation(self).matches(criteria)
+        except ValueError:
+            if strict:
+                raise
+            return []
 
     @_locked
     def list_groups(self) -> list[dict]:
+        from .services.smart_groups import Evaluation
+        evaluation = Evaluation(self, sidebar=True)
         out = []
         for r in self._conn.execute("SELECT * FROM groups ORDER BY kind, name"):
             g = dict(r)
             if g["kind"] == "smart":
+                evaluation.using_quality = False
                 try:
-                    crit = json.loads(g["criteria"] or "{}")
-                except json.JSONDecodeError:
-                    crit = {}
-                g["criteria"] = crit
-                g["count"] = len(self.smart_matches(crit))
+                    g["criteria"] = json.loads(g["criteria"] or "{}")
+                    ids = evaluation.matches(g["criteria"])
+                    g["count"] = len(ids) if ids is not None else None
+                    if evaluation.using_quality:
+                        g["inspection"] = True
+                except ValueError:
+                    g.update(criteria={}, count=0)
             else:
                 g["count"] = self._conn.execute(
                     "SELECT COUNT(*) FROM paper_groups WHERE group_id=?",
@@ -1664,7 +1665,6 @@ class Database:
                             (paper_id,))
             return cur.rowcount > 0
 
-    @_locked
     def group_paper_ids(self, group_id: int) -> list[int]:
         g = self.group_row(group_id)
         if not g:
@@ -1674,9 +1674,10 @@ class Database:
                 return self.smart_matches(json.loads(g["criteria"] or "{}"))
             except json.JSONDecodeError:
                 return []
-        return [int(r[0]) for r in self._conn.execute(
-            "SELECT paper_id FROM paper_groups WHERE group_id=? "
-            "ORDER BY paper_id", (group_id,))]
+        with self._lock:
+            return [int(r[0]) for r in self._conn.execute(
+                "SELECT paper_id FROM paper_groups WHERE group_id=? "
+                "ORDER BY paper_id", (group_id,))]
 
     def group_add_papers(self, group_id: int, paper_ids: list[int]) -> int:
         if not self.group_row(group_id):
@@ -2268,6 +2269,9 @@ class Database:
                 notes_after = notes_before
                 notes_applied = False
 
+            from .services import reading_history
+            reading_history.move_in_tx(c, merge_id, keep_id, drop_id)
+
             # ---- 5) delete dropped paper (business rows; audit refs cleaned)
             c.execute("UPDATE jobs SET paper_id=NULL WHERE paper_id=?",
                       (drop_id,))
@@ -2535,6 +2539,8 @@ class Database:
                 f"INSERT INTO papers({', '.join(cols)}) "
                 f"VALUES({', '.join('?' * len(cols))})",
                 [rowv[col] for col in cols])
+            from .services import reading_history
+            reading_history.restore_in_tx(c, merge_log_id, keep_id, drop_id)
             for p in drop_snap["provenance"]:
                 c.execute(
                     "INSERT INTO metadata_provenance(paper_id, field, value, "

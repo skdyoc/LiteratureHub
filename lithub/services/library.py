@@ -21,15 +21,17 @@ def create_group(db: Database, name: str, kind: str = "manual",
 
 
 def update_group(db: Database, group_id: int, body: dict) -> dict | None:
-    if not db.group_row(group_id):
-        return None
-    if body.get("name"):
-        db.rename_group(group_id, body["name"])
-    if "criteria" in body and db.group_row(group_id)["kind"] == "smart":
-        with db.tx() as c:
+    from .smart_groups import validate
+    with db.tx() as c:
+        row = db.group_row(group_id)
+        if not row:
+            return None
+        if "criteria" in body and row["kind"] == "smart":
+            validate(db, body["criteria"], editing=group_id)
             c.execute("UPDATE groups SET criteria=? WHERE id=?",
-                      (json.dumps(body["criteria"], ensure_ascii=False),
-                       group_id))
+                      (json.dumps(body["criteria"], ensure_ascii=False), group_id))
+        if body.get("name"):
+            db.rename_group(group_id, body["name"])
     return db.group_row(group_id)
 
 

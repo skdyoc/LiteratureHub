@@ -71,3 +71,39 @@ python -m lithub --data-root "D:/example/library" task show 17 --json
 `download_pdf` 的 `chains` 参数按填写顺序尝试获取链路。指定单条链路时仍可用 `chain`。CLI 对应写法为 `acquire --paper-id 42 --chain multisource --chain cdp`。通过 `POST /api/v1/tasks` 创建获取任务时，将有序列表放在 `params.chains`。
 
 写工具由人工在桌面界面或真实的本地终端确认。自动化流程可以提交请求、轮询任务和读取结果。
+
+## 2.3.2 只读体检与换机副本
+
+使用 lithub quality --json 获取 counts、paper_ids 和 items。默认逐页打开 PDF 并核对哈希，--quick 检查首尾页并跳过哈希。lithub portable --target 绝对目录 --json 生成清单。核对之后在同一命令附加 --apply --plan-id 预检标识。两者均可显式指定 --data-root。API 限本机所有者，POST /api/v1/library/quality 传 deep，POST /api/v1/library/portable 传 target、dry_run 和 plan_id。
+
+父任务按 result.counts 分类，以 result.downloaded 表示本次入库数量。每项 result.history 保留来源、结果、是否已启动等信息。未实际启动的来源不增加 attempts。
+
+## 2.4.0 本机只读 MCP
+
+将 MCP 客户端的命令设为安装目录里的 `lithub.exe`，参数依次填写 `mcp`、`--data-root` 和文献库根目录。下面的路径仅作示例，配置时请换成本机绝对路径。
+
+```json
+{
+  "mcpServers": {
+    "literaturehub": {
+      "command": "C:\\Users\\Example\\AppData\\Local\\Programs\\LiteratureHub\\lithub.exe",
+      "args": ["mcp", "--data-root", "D:\\MyLibrary"]
+    }
+  }
+}
+```
+
+源码环境用 python -m lithub mcp --data-root 绝对目录。也可省略 --data-root 以使用默认文献库。通过标准输入输出传递每行一条的 JSON-RPC 消息，客户端可发送 initialize、tools/list、tools/call。无需桌面窗口或后台 HTTP 服务。仅为可信的本机客户端启用，授权后客户端能读取文献内容。连接期间使用只读上下文，如需看到其他程序刚写入的数据可重连。
+
+| 工具 | 典型参数 | 返回内容 |
+| --- | --- | --- |
+| search_papers | query | 本地检索结果 |
+| get_paper | paper_id | 元数据、摘要和附件概要 |
+| get_fulltext | paper_id、kind | 分段读取 md 或 pdf |
+| get_pdf_pages | paper_id、start_page、end_page | 最多连续十页，含起止页。可用 chars_per_page 控制每页文本长度 |
+| get_pdf_page_image | paper_id、page、max_side | JPEG 页图和引用 |
+| get_annotations | paper_id、page | 当前版本的批注，省略页码则返回各页批注 |
+
+页码从 1 开始。核实实验条件时先确定文献号，再读指定页。检查 truncated 字段，遇到扫描件或图表可取页图核对。引用包含 paper_id、sha256 和 page。仅有摘要时会标明 abstract_only，请勿据此声称读过全文。
+
+HTTP 所有者接口 GET /api/v1/papers/{id}/reading 返回当前阅读位置、新旧批注和附件哈希。POST 同一路径传入 sha256 及 position 或 annotation。选区为旋转后显示页上的归一化矩形，顺序为左、上、右、下。GET /api/v1/papers/{id}/reading/versions/{sha256} 仅返回与此文献关联且内容匹配的 PDF。MCP 不提供写入和联网操作。

@@ -1,4 +1,5 @@
 """仅给集成下载器使用的请求会话。独立下载模块与进程全局代理保持不变。"""
+from time import monotonic
 from urllib.parse import urlsplit
 
 import requests
@@ -25,7 +26,8 @@ class DownloadSession(requests.Session):
         self.begin(None)
         original.close()
 
-    def begin(self, report):
+    def begin(self, report, *, cancelled=None):
+        self.cancelled = cancelled
         self.report = report
         self.attempts = self.network_errors = 0
         self.route = ""
@@ -47,28 +49,57 @@ class DownloadSession(requests.Session):
         selected.update(proxies or {})
         return super().merge_environment_settings(url, selected, stream, verify, cert)
 
+    def pdf_chunks(self, response):
+        """Count actual decoded bytes. Never infer speed from Content-Length."""
+        start = monotonic()
+        last = start
+        received = reported = 0
+        for chunk in response.iter_content(chunk_size=65536):
+            if self.cancelled and self.cancelled():
+                return
+            if not chunk:
+                continue
+            yield chunk
+            received += len(chunk)
+            now = monotonic()
+            if not reported or now - last >= 0.5:
+                self._progress(received, now - start)
+                reported, last = received, now
+            if self.cancelled and self.cancelled():
+                return
+        if received > reported:
+            self._progress(received, monotonic() - start)
+
+    def _progress(self, received, elapsed):
+        if self.report:
+            text = f"Sci-Hub · 正在传输 PDF · 已接收 {received} 字节"
+            if elapsed >= 0.1:
+                text += f" · 平均 {received / elapsed / 1024:.2f} KiB/s"
+            self.report(text)
+
     def send(self, request, **kwargs):
-        self.attempts += 1
+        if self.cancelled and self.cancelled():
+            raise requests.RequestException("批次已停止")
         proxy = requests.utils.select_proxy(request.url, kwargs.get("proxies") or {})
-        self.route = "直连"
-        if proxy:
-            parsed = urlsplit(proxy if "://" in proxy else "//" + proxy)
-            self.route = f"代理 {parsed.hostname}" + (f":{parsed.port}" if parsed.port else "")
+        self.route = "代理" if proxy else "直连"
         try:
             if self.require_proxy and not proxy:
                 self.route = "未选到代理，已阻止直连"
                 raise requests.exceptions.ProxyError(self.route)
             if self.report:
                 timeout = kwargs.get("timeout")
-                if isinstance(timeout, tuple) and len(timeout) == 2:
-                    limit = f" · 连接 {timeout[0]} 秒 / 读取 {timeout[1]} 秒"
+                if isinstance(timeout, tuple) and len(timeout) == 2 and all(isinstance(t, (int, float)) for t in timeout):
+                    limit = f" · 连接超时 {timeout[0]:g} 秒 / 读取超时 {timeout[1]:g} 秒"
                 elif isinstance(timeout, (float, int)):
                     limit = f" · 超时 {timeout} 秒"
                 else:
                     limit = ""
-                phase = "读取 PDF" if kwargs.get("stream") else "查询 DOI"
-                self.report(f"Sci-Hub 请求 {self.attempts} · {urlsplit(request.url).hostname} · "
+                phase = "获取 PDF" if kwargs.get("stream") else "请求镜像页面"
+                self.report(f"Sci-Hub 请求 {self.attempts + 1} · {urlsplit(request.url).hostname} · "
                             f"{self.route} · {phase}{limit}")
+            if self.cancelled and self.cancelled():
+                raise requests.RequestException("批次已停止")
+            self.attempts += 1
             return super().send(request, **kwargs)
         except (requests.ConnectionError, requests.Timeout) as exc:
             self.network_errors += 1

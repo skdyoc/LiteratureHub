@@ -5,6 +5,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtWidgets as W
 
+from .. import paths
 from . import workers
 from .welcome import errors
 from ...core import libraries
@@ -39,18 +40,19 @@ class LibraryActions(W.QDialog):
             location.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
             location.setWordWrap(True)
             layout.addWidget(location)
-        layout.addWidget(W.QLabel("备份包含数据库与托管附件。仅引用的文件仍需保留原件。"))
+        layout.addWidget(W.QLabel("普通备份只包含数据库与托管附件。换机副本还会复制外部引用的附件。"))
         row = W.QHBoxLayout()
         layout.addLayout(row)
         self.actions = []
-        for name, slot in (("创建备份", self.backup), ("切换已有库", self.switch),
+        for name, slot in (("创建备份", self.backup), ("导出换机副本…", self.portable),
+                           ("切换已有库", self.switch),
                            ("新建或恢复…", self.choose_on_restart)):
             button = W.QPushButton(name)
             button.clicked.connect(slot)
             row.addWidget(button)
             self.actions.append(button)
         row.addStretch()
-        layout.addWidget(W.QLabel("外部引用 · 未检查 ≠ 丢失。只有手动检查或重新定位时才会访问外部文件。"))
+        layout.addWidget(W.QLabel("外部引用 · 未检查 ≠ 丢失。检查、重新定位和换机导出时会访问外部文件。"))
         self.filters = W.QWidget()
         fields = W.QHBoxLayout(self.filters)
         fields.setContentsMargins(0, 0, 0, 0)
@@ -135,6 +137,69 @@ class LibraryActions(W.QDialog):
         if path:
             self.run(lambda: self.api.post("/api/v1/library/backup", {"destination": path}, timeout=3600),
                      lambda r: self.status.setText("备份已完成  " + r["backup_dir"]))
+
+    def portable(self):
+        target = W.QFileDialog.getExistingDirectory(self, "选择保存换机副本的空目录")
+        if not target:
+            return
+        endpoint = paths.LIBRARY_PORTABLE
+
+        def finish(report):
+            if report.get("ok") and report.get("verified"):
+                self.status.setText(f"已复制并核验 {report['planned']} 个附件。"
+                                    f"在新机器上选择“打开已有库”，打开整个目录 {target}")
+            else:
+                self.status.setText(report.get("message") or "换机导出失败。")
+                self.portable_report(report)
+
+        def preview(report):
+            self.status.setText(report.get("message") or "请核对换机清单。")
+            if not self.portable_report(report, preview=True):
+                if report.get("ok"):
+                    self.status.setText("已取消换机导出，未创建副本。")
+                return
+            params = dict(target=target, dry_run=False, plan_id=report["plan_id"])
+            self.run(lambda: self.api.post(endpoint, params, timeout=3600), finish, report=True)
+            self.status.setText("正在复制附件并独立校验副本，请保留此窗口…")
+
+        self.run(lambda: self.api.post(endpoint, dict(target=target, dry_run=True, plan_id=""),
+                                       timeout=3600), preview, report=True)
+        self.status.setText("正在核验托管和外部附件，请保留此窗口…")
+
+    def portable_report(self, report, *, preview=False):
+        can_copy = preview and report.get("ok") and report.get("plan_id")
+        box = W.QMessageBox(self)
+        box.setWindowTitle("换机副本预检" if preview else "换机导出失败")
+        box.setTextFormat(QtCore.Qt.PlainText)
+        box.setText(report.get("message") or "请核对清单。")
+        conflicts = report.get("errors", [])
+        limit = 200
+        lines = [str(e.get("message", e) if isinstance(e, dict) else e) for e in conflicts[:limit]]
+        if len(conflicts) > limit:
+            lines.insert(0, f"共 {len(conflicts)} 项问题，以下显示前 {limit} 项。")
+        if can_copy:
+            box.setInformativeText(
+                f"目标目录  {report['target']}\n"
+                f"共 {report['planned']} 个附件，其中 {report['external']} 个为外部引用。"
+                f"附件合计 {report['bytes'] / 1024**2:,.2f} MiB，另需数据库空间。\n\n"
+                "保留原库与原件。副本不含任务队列、旧客户端授权、本机配置或浏览器登录态。"
+                "换机后请重新配置 API 密钥、授权客户端并登录浏览器。")
+            items = report.get("items", [])
+            if len(items) > limit:
+                lines.append(f"以下显示前 {limit} 项，优先列出外部引用。全部附件均会复制和校验。")
+                items = sorted(items, key=lambda i: not i["external"])[:limit]
+            lines.extend(f"{i['source']} → {i['storage_rel']}\nSHA-256  {i['sha256']}"
+                         for i in items)
+            confirm = box.addButton("确认导出", W.QMessageBox.AcceptRole)
+            cancel = box.addButton("取消", W.QMessageBox.RejectRole)
+            box.setDefaultButton(cancel)
+        else:
+            box.setInformativeText("\n".join(lines[:3]))
+            box.addButton("关闭", W.QMessageBox.RejectRole)
+        if lines:
+            box.setDetailedText("\n\n".join(lines))
+        box.exec()
+        return bool(can_copy and box.clickedButton() == confirm)
 
     def reload(self, message=""):
         def show(report):

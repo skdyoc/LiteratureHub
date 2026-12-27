@@ -332,6 +332,8 @@ class Chain(AcquireChain):
     def fetch(self, paper: dict, workdir: Path, ctx) -> dict:
         doi = (paper.get("doi") or "").strip()
         pid = int(paper["id"])
+        if ctx.cancelled():
+            return {"status": "cancelled", "reason": "批次已停止"}
         seen: set[str] = set()
 
         # ---- 1) 开放获取:Unpaywall(需要邮箱)→ OpenAlex(免密钥)→ MDPI ----
@@ -342,12 +344,21 @@ class Chain(AcquireChain):
             if url in seen:
                 continue
             seen.add(url)
-            ctx.report(pid, f"fetching: {via} · 获取全文 · {urlparse(url).hostname or '未知站点'}")
+            host = urlparse(url).hostname or via
+            ctx.report(pid, f"fetching: {via} · 获取全文 · {host} · 连接超时 15 秒 / 读取超时 180 秒")
+            if ctx.cancelled():
+                return {"status": "cancelled", "reason": "批次已停止"}
             path, why = _fetch(url, workdir, ctx.option("oa_env_proxy"))
             if path is not None:
                 return {"status": DOWNLOADED, "pdf_path": str(path), "via": via}
             tried += 1
-            last_why = f"{urlparse(url).netloc or via}: {why.split(' for url:')[0][:70]}"
+            # requests errors may include signed URLs and proxy credentials.
+            message = why.split(" for url:")[0]
+            if not re.fullmatch(r"HTTPError: [0-9]{3} (Client|Server) Error: [A-Za-z ]+", message):
+                message = message.split(":", 1)[0].split(" (", 1)[0]
+                if not re.fullmatch(r"[A-Za-z-]+", message):
+                    message = "下载失败"
+            last_why = f"{host}: {message[:70]}"
 
         # 「没找到」和「找到了但都没取到」是两回事:后者换个链路(带机构权限的
         # 浏览器)可能就拿得到,原因里要说清楚是谁、为什么拒的
@@ -356,12 +367,14 @@ class Chain(AcquireChain):
                    f"找到 {tried} 个开放获取地址但都没取到(最后一个 {last_why})")
 
         # ---- 2) Sci-Hub ----
+        if ctx.cancelled():
+            return {"status": "cancelled", "reason": "批次已停止"}
         if not ctx.option("scihub"):
             return {"status": NO_OA_VERSION,
                     "reason": f"{oa_note};Sci-Hub 已关闭(可在「设置 → 多源下载」里打开)"}
+        ctx.report(pid, "fetching: Sci-Hub · 准备代理")
         if ctx.cancelled():
             return {"status": "cancelled", "reason": "批次已停止"}
-        ctx.report(pid, "fetching: Sci-Hub · 准备代理")
         downloader = self._scihub(ctx)
         if downloader is None:
             return {"status": NOT_CONFIGURED,
@@ -376,16 +389,19 @@ class Chain(AcquireChain):
         # 文件,它既然没过闸(这篇仍缺 PDF)就不会再过:清掉,免得每次拿它充数
         target.unlink(missing_ok=True)
         session = downloader.session
-        session.begin(lambda detail: ctx.report(pid, f"fetching: {detail}"))
+        session.begin(lambda detail: ctx.report(pid, f"fetching: {detail}"), cancelled=ctx.cancelled)
         ctx.report(pid, "fetching: Sci-Hub · 选择代理并连接")
         result = downloader.download(
             doi, output_dir=str(workdir), filename=target.name,
             max_retries=int(ctx.option("scihub_max_retries")))
+        if ctx.cancelled():
+            target.unlink(missing_ok=True)
+            return {"status": "cancelled", "reason": "批次已停止"}
         if result.success and result.pdf_path:
             return {"status": DOWNLOADED, "pdf_path": result.pdf_path, "via": "scihub"}
         if downloader.verification_hosts:
             return {"status": "verification_required", "reason": (
-                "Sci-Hub 部分镜像要求人机验证：" + ", ".join(sorted(downloader.verification_hosts))
+                "Sci-Hub 部分镜像要求人机验证，未启动浏览器：" + ", ".join(sorted(downloader.verification_hosts))
                 + f"。本篇有 {session.network_errors} 次连接失败，最后请求使用{session.route}")}
         if downloader.skipped_verification_hosts and not session.attempts:
             return {"status": "verification_required", "reason":
@@ -413,7 +429,9 @@ class Chain(AcquireChain):
         if ctx.option("unpaywall"):
             client = self._unpaywall(ctx)
             if client is not None:
-                ctx.report(pid, "fetching: Unpaywall · 查询开放版本")
+                ctx.report(pid, f"fetching: Unpaywall · 查询开放版本 · 超时 {getattr(client, 'timeout', 30)} 秒")
+                if ctx.cancelled():
+                    return
                 ctx.db.record_api_call("unpaywall", pid, "query")
                 try:
                     from ...connectors.literature_downloader.unpaywall_client import (
@@ -428,7 +446,9 @@ class Chain(AcquireChain):
         if ctx.cancelled():
             return
         if ctx.option("openalex"):
-            ctx.report(pid, "fetching: OpenAlex · 查询开放版本")
+            ctx.report(pid, "fetching: OpenAlex · 查询开放版本 · 超时 25 秒")
+            if ctx.cancelled():
+                return
             ctx.db.record_api_call("openalex", pid, "get_by_doi")
             try:
                 cand = openalex.get_by_doi(
@@ -445,7 +465,9 @@ class Chain(AcquireChain):
             return
         if not doi.lower().startswith(_MDPI_PREFIX):
             return
-        ctx.report(pid, "fetching: MDPI · 查找 PDF 地址")
+        ctx.report(pid, "fetching: MDPI · 查找 PDF 地址 · 连接超时 10 秒 / 读取超时 20 秒")
+        if ctx.cancelled():
+            return
         guess = _mdpi_pdf(doi, ctx, pid)
         if guess:
             yield "mdpi", guess
